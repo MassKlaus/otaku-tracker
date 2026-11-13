@@ -48,15 +48,46 @@ The first card is the unit everything else will be built from:
 - **Thumbnail** — the manual cover / volume art, a tinted placeholder for now (`cover_mark`).
 - **Title** and a **short description** (two lines, truncated).
 - **Source** — the site's icon stand-in, its name, and its host, e.g. `MangaDex · mangadex.org`.
-  Manual entries say `Added by hand` instead.
+  Manual entries say `Added by hand` instead. A host the source catalog knows is tinted (MangaDex
+  above); a free-form one stays muted.
 
 `Entry` and `Source` in `src/main.rs` are the shape the rest of the app (storage, sync, scrapers)
 will read from; `Media` picks the accent tint and the label on the right of each card.
+
+## Sources
+
+The tracker keeps a catalog of the sites it can pull from, generated from the two upstream
+catalogs into `assets/sources.json`:
+
+| Catalog | Upstream | What it gives us |
+| --- | --- | --- |
+| Kotatsu | `KotatsuApp/kotatsu-parsers` | manga/manhwa/manhua/comics/novel sites — name, title, locale, content type, base host |
+| Aniyomi | `aniyomiorg/aniyomi-extensions` (`repo` index) | anime extensions — name, base host |
+
+```sh
+pwsh -File scripts/gen-sources.ps1    # regenerate assets/sources.json
+```
+
+That currently yields **658 sites**, 653 from Kotatsu and 5 from Aniyomi, with a host for 640-odd of
+them. Both upstream repos are archived, so this is a snapshot of their last state:
+
+- Kotatsu's parsers stopped in late 2025.
+- Aniyomi's `repo` branch now lists only its three self-hosted extensions (Google Drive,
+  GoogleDriveIndex, Jellyfin ×3); the streaming extensions were removed upstream. The anime side is
+  therefore thin, and the demo anime card (Crunchyroll) deliberately uses a free-form source instead.
+
+`src/sources.rs` parses the JSON once and exposes `sources::all()`, `sources::len()`,
+`sources::by_domain(host)` and `sources::by_kind()`. Cards resolve their source through
+`Source::catalog(host)`, so a site that appears in the catalog is a site the app already knows how to
+show. NSFW-typed Kotatsu entries are dropped at generation time.
 
 ## Layout
 
 ```
 src/main.rs   state, view, card, theme toggle, headless tests
+src/sources.rs catalog loader (all / len / by_domain / by_kind) + tests
+assets/sources.json  generated catalog of sites
+scripts/gen-sources.ps1  regenerates the catalog from upstream
 demo/         stills rendered with `--snap`
 vendor/       Rune's patched crates (wgpu-hal, winit, parley_engine, accesskit_windows)
 ```

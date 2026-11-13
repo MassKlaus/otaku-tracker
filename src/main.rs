@@ -4,6 +4,8 @@
 //! `cargo run` opens the window. `cargo run -- --snap library.png --scene library` renders the
 //! same view headlessly, which is how the layout gets checked without a display.
 
+mod sources;
+
 use rune::tok::{self, type_};
 use rune::{AppSpec, Cx, El, ScrollSpec, col, el, row, text};
 
@@ -34,11 +36,31 @@ impl Media {
     }
 }
 
-/// Where an entry came from: the site's name, its host, and a glyph standing in for its icon.
+/// Where an entry came from. Either a site from the generated catalog, or a free-form note for
+/// anything the catalogs don't cover yet.
 struct Source {
     name: &'static str,
     host: &'static str,
-    mark: &'static str,
+    /// `true` when the site was looked up in `sources::all()`.
+    catalogued: bool,
+}
+
+impl Source {
+    /// A site from `assets/sources.json`, found by its host.
+    fn catalog(host: &str) -> Option<Self> {
+        let site = sources::by_domain(host)?;
+        Some(Self {
+            name: site.title.as_str(),
+            host: site.domain.as_str(),
+            catalogued: true,
+        })
+    }
+
+    const MANUAL: Self = Self {
+        name: "Added by hand",
+        host: "manual entry",
+        catalogued: false,
+    };
 }
 
 struct Entry {
@@ -66,7 +88,9 @@ impl State {
                     description: "A mage and her old party retrace a ten-year journey, one quiet \
                                   decade at a time.",
                     media: Media::Anime,
-                    source: Source { name: "Crunchyroll", host: "crunchyroll.com", mark: "C" },
+                    // Aniyomi's archived index only lists self-hosted extensions, so the anime
+                    // catalog has no Crunchyroll to look up yet; this one stays free-form.
+                    source: Source { name: "Crunchyroll", host: "crunchyroll.com", catalogued: false },
                     cover_mark: "F",
                 },
                 Entry {
@@ -74,7 +98,8 @@ impl State {
                     description: "A king reborn into a world of mana starts over, and the clock is \
                                   already running.",
                     media: Media::Manga,
-                    source: Source { name: "MangaDex", host: "mangadex.org", mark: "M" },
+                    source: Source::catalog("mangadex.org")
+                        .expect("MangaDex ships in the generated Kotatsu catalog"),
                     cover_mark: "B",
                 },
                 Entry {
@@ -82,7 +107,7 @@ impl State {
                     description: "Added by hand: the shelf copy, read twice. Notes and page counts \
                                   live in the entry.",
                     media: Media::Manual,
-                    source: Source { name: "Added by hand", host: "manual entry", mark: "+" },
+                    source: Source::MANUAL,
                     cover_mark: "BL",
                 },
             ],
@@ -109,8 +134,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(
                     text(format!(
-                        "{} entries · anime, manga and everything logged by hand",
-                        s.entries.len()
+                        "{} entries · {} sites in the source catalog",
+                        s.entries.len(),
+                        sources::len()
                     ))
                     .font(type_::BODY)
                     .color(t.text_secondary),
@@ -143,6 +169,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         )
 }
 
+/// The letter a source badge shows for a site name.
+fn initial(name: &str) -> String {
+    match name.chars().next() {
+        Some(c) => c.to_uppercase().to_string(),
+        None => "·".to_string(),
+    }
+}
+
 /// One library card: cover thumbnail, title, short description, and where it came from.
 fn card(e: &Entry, index: usize, selected: bool, dark: bool, t: &tok::Theme) -> El {
     let accent = tok::accent(e.media.accent(), dark);
@@ -166,7 +200,7 @@ fn card(e: &Entry, index: usize, selected: bool, dark: bool, t: &tok::Theme) -> 
         .fill(t.control_track)
         .center()
         .child(
-            text(e.source.mark)
+            text(initial(e.source.name))
                 .font(tok::TextStyle::new(9.0, 600.0))
                 .color(t.text_secondary),
         );
@@ -177,7 +211,12 @@ fn card(e: &Entry, index: usize, selected: bool, dark: bool, t: &tok::Theme) -> 
         .gap(6.0)
         .child(source_icon)
         .child(text(e.source.name).font(type_::LABEL).color(t.text))
-        .child(text(e.source.host).font(type_::BODY).color(t.text_secondary))
+        // A host the catalog knows is tinted: it's a site the tracker can pull from.
+        .child(
+            text(e.source.host)
+                .font(type_::BODY)
+                .color(if e.source.catalogued { accent } else { t.text_secondary }),
+        )
         .child(el().grow(1.0))
         .child(text(e.media.label()).font(type_::LABEL).color(accent));
 

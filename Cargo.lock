@@ -2096,6 +2096,8 @@ name = "otaku-tracker"
 version = "0.1.0"
 dependencies = [
  "rune",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

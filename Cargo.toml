@@ -8,6 +8,9 @@ publish = false
 # Rune is pre-release: pin a rev of `dev`, which is never rewritten.
 rune = { git = "https://github.com/anomalyco/rune", rev = "f545a88e46db435691136029a40e0db65cf91c9f" }
 
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 # Rune builds against patched copies of four published crates (GPU present rects on DX12, a faster
 # window add on Windows, bidi/shaping fixes, and accessibility headings). A dependency's `[patch]`
 # doesn't apply to the workspace that depends on it, so every app that builds Rune patches them too.
