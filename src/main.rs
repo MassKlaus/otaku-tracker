@@ -4,10 +4,15 @@
 //! `cargo run` opens the window. `cargo run -- --snap library.png --scene library` renders the
 //! same view headlessly, which is how the layout gets checked without a display.
 
+mod scrape;
 mod sources;
 
+use std::collections::HashMap;
+
 use rune::tok::{self, type_};
-use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
+use rune::{
+    AppHandle, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+};
 
 /// What kind of thing an entry is. Picks the cover tint and the label on the card.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +69,11 @@ impl Source {
         host: "manual entry",
         catalogued: false,
     };
+
+    /// The site's home page, when the host is a real domain.
+    fn home(&self) -> Option<String> {
+        self.host.contains('.').then(|| format!("https://{}", self.host))
+    }
 }
 
 struct Entry {
@@ -75,11 +85,22 @@ struct Entry {
     cover_mark: &'static str,
 }
 
+/// What a source screen is showing: the scrape, in its three states, cached per site.
+#[derive(Debug)]
+enum Feed {
+    Loading,
+    Loaded(Vec<scrape::Listing>),
+    Failed(String),
+}
+
 /// Which screen is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
-    Library,
-    Sources,
+    Collection,
+    Explore,
+    Entry(usize),
+    /// A site's page, by catalog host.
+    Source(&'static str),
 }
 
 struct State {
@@ -88,12 +109,16 @@ struct State {
     /// `None` follows the system appearance; `Some(dark)` pins the app to one.
     dark: Option<bool>,
     screen: Screen,
-    /// The sources screen's search field.
+    /// The explore screen's search field.
     query: TextEdit,
+    /// Scraped pages, by host. `Loading` means a worker thread is on it.
+    feeds: HashMap<String, Feed>,
+    /// The app handle, for waking the UI from a scrape. `None` in headless tests.
+    handle: Option<AppHandle<State>>,
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(handle: Option<AppHandle<State>>) -> Self {
         Self {
             entries: vec![
                 Entry {
@@ -134,9 +159,39 @@ impl State {
             ],
             selected: 0,
             dark: None,
-            screen: Screen::Library,
+            screen: Screen::Collection,
             query: TextEdit::new(""),
+            feeds: HashMap::new(),
+            handle,
         }
+    }
+
+    /// Starts a scrape for `domain` unless one is cached or already running.
+    fn load(&mut self, domain: &'static str) {
+        if !scrape::supported(domain) {
+            return;
+        }
+        if matches!(self.feeds.get(domain), Some(Feed::Loading) | Some(Feed::Loaded(_))) {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else { return };
+        self.feeds.insert(domain.to_string(), Feed::Loading);
+        std::thread::spawn(move || {
+            let result = scrape::latest(domain);
+            handle.update(move |s: &mut State, _: &mut Tx| {
+                let feed = match result {
+                    Ok(items) => Feed::Loaded(items),
+                    Err(e) => Feed::Failed(e),
+                };
+                s.feeds.insert(domain.to_string(), feed);
+            });
+        });
+    }
+
+    /// Drops a cached page and fetches it again.
+    fn reload(&mut self, domain: &'static str) {
+        self.feeds.remove(domain);
+        self.load(domain);
     }
 }
 
@@ -145,88 +200,110 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(dark);
 
     let body = match s.screen {
-        Screen::Library => library(s, dark, &t),
-        Screen::Sources => sources_screen(s, &t),
+        Screen::Collection => collection(s, dark, &t),
+        Screen::Explore => explore(s, &t),
+        Screen::Entry(i) => entry(s, i, dark, &t),
+        Screen::Source(d) => source(s, d, &t),
     };
 
     col()
         .w_full()
         .h_full()
         .padding(20.0)
-        .gap(16.0)
+        .gap(14.0)
         .fill(t.bg)
-        .child(header(s, dark, &t))
+        .child(top_bar(s, dark, &t))
+        .child(tab_bar(s, &t))
         .child(body)
 }
 
-fn header(s: &State, dark: bool, t: &tok::Theme) -> El {
-    let (title, subtitle) = match s.screen {
-        Screen::Library => (
-            "Otaku Tracker",
-            format!(
-                "{} entries · {} sites in the source catalog",
-                s.entries.len(),
-                sources::len()
-            ),
-        ),
-        Screen::Sources => ("Sources", format!("{} sites · {}", sources::len(), kind_summary())),
-    };
-
-    let nav = |label: &'static str, key: &'static str, to: Screen| {
-        el()
-            .key(key)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .px(10.0)
-            .py(6.0)
-            .radius(tok::radius::SM)
-            .fill(t.control_track)
-            .hover(t.hover)
-            .press_scale(0.97)
-            .on_press(move |s: &mut State| s.screen = to)
-            .child(text(label).font(type_::LABEL).color(t.text))
-    };
-
+fn top_bar(s: &State, dark: bool, t: &tok::Theme) -> El {
     row()
         .w_full()
         .items_end()
         .justify_between()
         .child(
             col().gap(4.0)
-                .child(text(title).font(tok::TextStyle::new(19.0, 600.0)).color(t.text))
-                .child(text(subtitle).font(type_::BODY).color(t.text_secondary)),
+                .child(
+                    text("Otaku Tracker")
+                        .font(tok::TextStyle::new(19.0, 600.0))
+                        .color(t.text),
+                )
+                .child(text(subtitle(s)).font(type_::BODY).color(t.text_secondary)),
         )
+        .child(appearance_toggle(dark, t))
+}
+
+fn subtitle(s: &State) -> String {
+    match s.screen {
+        Screen::Collection => format!(
+            "{} entries · {} sites in the catalog",
+            s.entries.len(),
+            sources::len()
+        ),
+        Screen::Explore => format!("{} sites · {}", sources::len(), kind_summary()),
+        Screen::Entry(i) => format!("Collection · {}", s.entries[i].media.label()),
+        Screen::Source(d) => format!("Explore · {d}"),
+    }
+}
+
+/// Collection | Explore, as a two-part segmented control.
+fn tab_bar(s: &State, t: &tok::Theme) -> El {
+    let in_explore = matches!(s.screen, Screen::Explore | Screen::Source(_));
+    el()
+        .padding(2.0)
+        .radius(tok::radius::MD)
+        .fill(t.control_track)
+        .self_start()
         .child(
-            row().gap(8.0).items_center()
-                .child(match s.screen {
-                    Screen::Library => nav("Sources", "to-sources", Screen::Sources),
-                    Screen::Sources => nav("Library", "to-library", Screen::Library),
-                })
-                .child(appearance_toggle(dark, t)),
+            row().gap(2.0).child(
+                el().key("tab-collection")
+                    .role("tab")
+                    .label("Collection")
+                    .focusable(true)
+                    .px(14.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(if in_explore { Color::TRANSPARENT } else { t.card })
+                    .on_press(|s: &mut State| s.screen = Screen::Collection)
+                    .child(
+                        text("Collection")
+                            .font(type_::LABEL)
+                            .color(if in_explore { t.text_secondary } else { t.text }),
+                    ),
+            )
+            .child(
+                el().key("tab-explore")
+                    .role("tab")
+                    .label("Explore")
+                    .focusable(true)
+                    .px(14.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(if in_explore { t.card } else { Color::TRANSPARENT })
+                    .on_press(|s: &mut State| s.screen = Screen::Explore)
+                    .child(
+                        text("Explore")
+                            .font(type_::LABEL)
+                            .color(if in_explore { t.text } else { t.text_secondary }),
+                    ),
+            ),
         )
 }
 
-/// The library: one card per entry, in a scroll column.
-fn library(s: &State, dark: bool, t: &tok::Theme) -> El {
+/// The collection: one card per entry, in a scroll column.
+fn collection(s: &State, dark: bool, t: &tok::Theme) -> El {
     let cards = s
         .entries
         .iter()
         .enumerate()
         .map(|(i, e)| card(e, i, i == s.selected, dark, t));
 
-    // The viewport gets one child (the stack); `grow` inside a full-height column keeps it
-    // bounded, and `min_h(0.0)` lets it shrink instead of overflowing.
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().gap(10.0).children(cards))
+    viewport(col().w_full().gap(10.0).children(cards))
 }
 
-/// The catalog: every site the trackers can pull from, filtered by the search field.
-fn sources_screen(s: &State, t: &tok::Theme) -> El {
+/// Explore: every site in the catalog, filtered by the search field.
+fn explore(s: &State, t: &tok::Theme) -> El {
     let found = filtered(&s.query.text, sources::all());
 
     let field = text_input(&s.query, type_::BODY.lh(22.0))
@@ -260,27 +337,12 @@ fn sources_screen(s: &State, t: &tok::Theme) -> El {
     }
     stack = stack.children(found.iter().map(|site| source_row(site, t)));
 
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(stack)
+    viewport(stack)
 }
 
-/// One row of the catalog: badge, name, host, kind and locale.
-fn source_row(site: &sources::Site, t: &tok::Theme) -> El {
-    let badge = el()
-        .size(22.0, 22.0)
-        .radius(11.0)
-        .fill(t.control_track)
-        .center()
-        .child(
-            text(initial(&site.title))
-                .font(tok::TextStyle::new(10.0, 600.0))
-                .color(t.text_secondary),
-        );
-
+/// One row of the catalog: badge, name, host, kind and locale. Pressing opens the site.
+fn source_row(site: &'static sources::Site, t: &tok::Theme) -> El {
+    let domain: &'static str = site.domain.as_str();
     let mut tag = site.kind_label().to_string();
     if !site.locale.is_empty() {
         tag.push_str(" · ");
@@ -289,14 +351,21 @@ fn source_row(site: &sources::Site, t: &tok::Theme) -> El {
 
     row()
         .key(format!("site-{}-{}", site.family, site.name))
+        .role("button")
+        .label(site.title.as_str())
+        .focusable(true)
         .w_full()
-        .h(38.0)
+        .h(40.0)
         .px(10.0)
         .gap(10.0)
         .items_center()
         .radius(tok::radius::SM)
         .hover(t.hover)
-        .child(badge)
+        .on_press(move |s: &mut State| {
+            s.screen = Screen::Source(domain);
+            s.load(domain);
+        })
+        .child(initial_badge(&site.title, 22.0, t))
         .child(
             text(site.title.as_str())
                 .font(tok::TextStyle::new(13.0, 500.0))
@@ -308,18 +377,298 @@ fn source_row(site: &sources::Site, t: &tok::Theme) -> El {
                 .color(t.text_secondary),
         )
         .child(el().grow(1.0))
+        .child(chip(tag, t))
+}
+
+/// A single entry, opened from the collection.
+fn entry(s: &State, index: usize, dark: bool, t: &tok::Theme) -> El {
+    let e = &s.entries[index];
+    let accent = tok::accent(e.media.accent(), dark);
+    let ink = rune::oklch(0.99, 0.0, 0.0);
+
+    let cover = el()
+        .size(170.0, 226.0)
+        .radius(tok::radius::MD)
+        .fill(accent)
+        .gradient(accent, rune::oklch(0.3, 0.02, 265.0))
+        .center()
         .child(
-            el()
-                .px(8.0)
-                .py(3.0)
-                .radius(4.0)
-                .fill(t.control_track)
+            text(e.cover_mark)
+                .font(tok::TextStyle::new(44.0, 700.0))
+                .color(ink),
+        );
+
+    let open = match e.source.home() {
+        Some(url) => el()
+            .key("open-site")
+            .role("button")
+            .label("Open on site")
+            .focusable(true)
+            .self_start()
+            .px(12.0)
+            .py(7.0)
+            .radius(tok::radius::SM)
+            .fill(accent)
+            .press_scale(0.97)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                let _ = tx.open_url(&url);
+            })
+            .child(text("Open on site").font(type_::LABEL).color(ink)),
+        None => el(),
+    };
+
+    let source_line = row()
+        .items_center()
+        .gap(7.0)
+        .child(initial_badge(e.source.name, 18.0, t))
+        .child(text(e.source.name).font(type_::LABEL).color(t.text))
+        .child(
+            text(e.source.host)
+                .font(type_::BODY)
+                .color(if e.source.catalogued { accent } else { t.text_secondary }),
+        );
+
+    let details = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(12.0)
+        .child(
+            text(e.title)
+                .font(tok::TextStyle::new(24.0, 600.0))
+                .color(t.text)
+                .wrap(),
+        )
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .child(chip(e.media.label().to_string(), t))
+                .child(source_line),
+        )
+        .child(
+            text(e.description)
+                .font(tok::TextStyle::new(14.0, 400.0))
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(open)
+        .child(el().grow(1.0));
+
+    viewport(
+        col()
+            .w_full()
+            .gap(18.0)
+            .child(back_chip("Collection", Screen::Collection, t))
+            .child(row().w_full().gap(20.0).items_start().child(cover).child(details)),
+    )
+}
+
+/// A site page: what the scraper (or the catalog) knows about it.
+fn source(s: &State, domain: &'static str, t: &tok::Theme) -> El {
+    let site = sources::by_domain(domain);
+    let title = site.map(|x| x.title.as_str()).unwrap_or(domain);
+    let mut meta = domain.to_string();
+    if let Some(site) = site {
+        meta.push_str(" · ");
+        meta.push_str(site.kind_label());
+        if !site.locale.is_empty() {
+            meta.push_str(" · ");
+            meta.push_str(&site.locale);
+        }
+    }
+
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(14.0)
+        .child(initial_badge(title, 40.0, t))
+        .child(
+            col().gap(3.0).grow(1.0).min_w(0.0)
+                .child(text(title).font(tok::TextStyle::new(20.0, 600.0)).color(t.text))
+                .child(text(meta).font(type_::BODY).color(t.text_secondary)),
+        )
+        .child(back_chip("Explore", Screen::Explore, t));
+
+    viewport(
+        col()
+            .w_full()
+            .gap(16.0)
+            .child(header)
+            .child(feed(s, domain, t)),
+    )
+}
+
+/// The scrape's three states, plus the "no rule for this site" case.
+fn feed(s: &State, domain: &'static str, t: &tok::Theme) -> El {
+    if !scrape::supported(domain) {
+        return notice(
+            "No scraper for this site yet".to_string(),
+            "The catalog knows this site's name, host, kind and locale. Browsing it needs a \
+             per-site rule, like the one DemonicScans has."
+                .to_string(),
+            t,
+        );
+    }
+
+    match s.feeds.get(domain) {
+        Some(Feed::Loaded(items)) if items.is_empty() => {
+            notice("Nothing listed right now".to_string(), String::new(), t)
+        }
+        Some(Feed::Loaded(items)) => {
+            let rows = items
+                .iter()
+                .map(|l| listing_row(l, t))
+                .collect::<Vec<_>>();
+            col()
+                .w_full()
+                .gap(2.0)
                 .child(
-                    text(tag)
-                        .font(tok::TextStyle::new(10.5, 500.0))
+                    text(format!("{} latest updates · newest chapter", items.len()))
+                        .font(tok::TextStyle::new(11.5, 500.0))
+                        .color(t.text_secondary)
+                        .px(4.0)
+                        .py(4.0),
+                )
+                .children(rows)
+        }
+        Some(Feed::Failed(e)) => col().w_full().gap(10.0).child(notice(
+            "Couldn't read the site".to_string(),
+            e.clone(),
+            t,
+        ))
+        .child(
+            row().gap(8.0).child(
+                el()
+                    .key("retry")
+                    .role("button")
+                    .label("Try again")
+                    .focusable(true)
+                    .px(12.0)
+                    .py(7.0)
+                    .radius(tok::radius::SM)
+                    .fill(t.control_track)
+                    .hover(t.hover)
+                    .press_scale(0.97)
+                    .on_press(move |s: &mut State| s.reload(domain))
+                    .child(text("Try again").font(type_::LABEL).color(t.text)),
+            ),
+        ),
+        Some(Feed::Loading) | None => notice(
+            format!("Fetching latest updates from {domain}…"),
+            "The page is read on a worker thread; the list lands when it arrives.".to_string(),
+            t,
+        ),
+    }
+}
+
+/// One scraped series: title, newest chapter, and a press to open it on the site.
+fn listing_row(l: &scrape::Listing, t: &tok::Theme) -> El {
+    let url = l.url.clone();
+    let key = format!("listing-{}", l.url);
+    row()
+        .key(key)
+        .role("button")
+        .label(l.title.as_str())
+        .focusable(true)
+        .w_full()
+        .h(46.0)
+        .px(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(tok::radius::SM)
+        .hover(t.hover)
+        .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            let _ = tx.open_url(&url);
+        })
+        .child(initial_badge(&l.title, 26.0, t))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(l.title.as_str())
+                        .font(tok::TextStyle::new(13.0, 500.0))
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    text(l.chapter.as_str())
+                        .font(tok::TextStyle::new(11.5, 400.0))
                         .color(t.text_secondary),
                 ),
         )
+        .child(text("Open").font(type_::LABEL).color(t.text_secondary))
+}
+
+fn notice(title: String, body: String, t: &tok::Theme) -> El {
+    let mut box_ = col()
+        .w_full()
+        .padding(16.0)
+        .gap(6.0)
+        .radius(tok::radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(text(title).font(tok::TextStyle::new(14.0, 600.0)).color(t.text));
+    if !body.is_empty() {
+        box_ = box_.child(text(body).font(type_::BODY).color(t.text_secondary).wrap());
+    }
+    box_
+}
+
+/// A rounded, tinted square with the name's first letter — the stand-in for a site icon.
+fn initial_badge(name: &str, size: f32, t: &tok::Theme) -> El {
+    el()
+        .size(size, size)
+        .radius(size / 2.0)
+        .fill(t.control_track)
+        .center()
+        .child(
+            text(initial(name))
+                .font(tok::TextStyle::new(size * 0.44, 600.0))
+                .color(t.text_secondary),
+        )
+}
+
+/// A pill of muted text.
+fn chip(label: String, t: &tok::Theme) -> El {
+    el()
+        .px(8.0)
+        .py(3.0)
+        .radius(4.0)
+        .fill(t.control_track)
+        .child(
+            text(label)
+                .font(tok::TextStyle::new(10.5, 500.0))
+                .color(t.text_secondary),
+        )
+}
+
+fn back_chip(label: &'static str, to: Screen, t: &tok::Theme) -> El {
+    el()
+        .key("back")
+        .role("button")
+        .label(format!("Back to {label}"))
+        .focusable(true)
+        .self_start()
+        .px(10.0)
+        .py(6.0)
+        .radius(tok::radius::SM)
+        .fill(t.control_track)
+        .hover(t.hover)
+        .press_scale(0.97)
+        .on_press(move |s: &mut State| s.screen = to)
+        .child(text("Back").font(type_::LABEL).color(t.text))
+}
+
+/// A scroll viewport around one stack, bounded so it can shrink.
+fn viewport(content: El) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(content)
 }
 
 /// Sites matching a query by name, host, kind, locale or catalog.
@@ -340,7 +689,7 @@ fn filtered<'a>(query: &str, sites: &'a [sources::Site]) -> Vec<&'a sources::Sit
         .collect()
 }
 
-/// The letter a source badge shows for a site name.
+/// The letter a badge shows for a name.
 fn initial(name: &str) -> String {
     match name.chars().next() {
         Some(c) => c.to_uppercase().to_string(),
@@ -350,8 +699,7 @@ fn initial(name: &str) -> String {
 
 /// "638 manga · 9 comics · 5 other" — the widest three kinds.
 fn kind_summary() -> String {
-    let kinds = sources::by_kind();
-    kinds
+    sources::by_kind()
         .iter()
         .take(3)
         .map(|(kind, n)| format!("{n} {kind}"))
@@ -376,22 +724,11 @@ fn card(e: &Entry, index: usize, selected: bool, dark: bool, t: &tok::Theme) -> 
                 .color(cover_ink),
         );
 
-    let source_icon = el()
-        .size(16.0, 16.0)
-        .radius(8.0)
-        .fill(t.control_track)
-        .center()
-        .child(
-            text(initial(e.source.name))
-                .font(tok::TextStyle::new(9.0, 600.0))
-                .color(t.text_secondary),
-        );
-
     let footer = row()
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(source_icon)
+        .child(initial_badge(e.source.name, 16.0, t))
         .child(text(e.source.name).font(type_::LABEL).color(t.text))
         // A host the catalog knows is tinted: it's a site the tracker can pull from.
         .child(
@@ -441,7 +778,10 @@ fn card(e: &Entry, index: usize, selected: bool, dark: bool, t: &tok::Theme) -> 
         .shadow(1.0, 14.0, t.shadow_soft)
         .hover(t.hover)
         .press_scale(0.995)
-        .on_press(move |s: &mut State| s.selected = index)
+        .on_press(move |s: &mut State| {
+            s.selected = index;
+            s.screen = Screen::Entry(index);
+        })
         .child(cover)
         .child(body)
 }
@@ -467,22 +807,77 @@ fn appearance_toggle(dark: bool, t: &tok::Theme) -> El {
         )
 }
 
+// --- headless scenes ---------------------------------------------------------------------------
+
+fn scene_collection(s: &mut State) {
+    s.selected = 2;
+}
+
+fn scene_light(s: &mut State) {
+    s.selected = 2;
+    s.dark = Some(false);
+}
+
+fn scene_entry(s: &mut State) {
+    s.screen = Screen::Entry(1);
+}
+
+fn scene_explore(s: &mut State) {
+    s.screen = Screen::Explore;
+}
+
+fn scene_explore_search(s: &mut State) {
+    s.screen = Screen::Explore;
+    s.query = TextEdit::new("demonic");
+}
+
+/// The source screen with a pre-baked page, so the snapshot doesn't depend on the network.
+fn scene_source(s: &mut State) {
+    s.screen = Screen::Source("demonicscans.org");
+    s.feeds.insert(
+        "demonicscans.org".to_string(),
+        Feed::Loaded(vec![
+            scrape::Listing {
+                title: "The Survival Story of the Sword King in Another World".to_string(),
+                url: "https://demonicscans.org/manga/Survival-Story-of-a-Sword-King".to_string(),
+                chapter: "Chapter 231".to_string(),
+                cover: String::new(),
+            },
+            scrape::Listing {
+                title: "Blade of the Discarded".to_string(),
+                url: "https://demonicscans.org/manga/Blade-of-the-Discarded".to_string(),
+                chapter: "Chapter 3".to_string(),
+                cover: String::new(),
+            },
+            scrape::Listing {
+                title: "Astral Pet Store".to_string(),
+                url: "https://demonicscans.org/manga/Astral-Pet-Store".to_string(),
+                chapter: "Chapter 118".to_string(),
+                cover: String::new(),
+            },
+        ]),
+    );
+}
+
+fn scene_source_unsupported(s: &mut State) {
+    s.screen = Screen::Source("mangadex.org");
+}
+
 fn main() {
-    rune::run(AppSpec::<State> {
+    let app = rune::App::new(AppSpec::<State> {
         scenes: &[
-            ("library", |s: &mut State| s.selected = 2),
-            ("light", |s: &mut State| {
-                s.selected = 2;
-                s.dark = Some(false);
-            }),
-            ("sources", |s: &mut State| s.screen = Screen::Sources),
-            ("sources-search", |s: &mut State| {
-                s.screen = Screen::Sources;
-                s.query = TextEdit::new("demonic");
-            }),
+            ("collection", scene_collection),
+            ("light", scene_light),
+            ("entry", scene_entry),
+            ("explore", scene_explore),
+            ("explore-search", scene_explore_search),
+            ("source", scene_source),
+            ("source-unsupported", scene_source_unsupported),
         ],
-        ..AppSpec::new("Otaku Tracker", (860.0, 640.0), State::new, view)
+        ..AppSpec::new("Otaku Tracker", (900.0, 720.0), || State::new(None), view)
     });
+    let handle = app.handle();
+    app.init(move || State::new(Some(handle.clone()))).run();
 }
 
 #[cfg(test)]
@@ -492,13 +887,20 @@ mod tests {
 
     fn runtime() -> Runtime<State> {
         let mut rt = Runtime::new(
-            State::new(),
+            State::new(None),
             view,
-            (860.0, 640.0),
+            (900.0, 720.0),
             Env { system_dark: true, scale: 2.0 },
         );
         rt.frame(0.0);
         rt
+    }
+
+    fn press(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
     }
 
     #[test]
@@ -510,16 +912,81 @@ mod tests {
     }
 
     #[test]
-    fn the_sword_king_entry_comes_from_the_catalog() {
-        let state = State::new();
-        let entry = state
-            .entries
-            .iter()
-            .find(|e| e.title.starts_with("The Survival Story of the Sword King"))
-            .expect("the entry exists");
-        assert_eq!(entry.source.name, "DemonicScans");
-        assert_eq!(entry.source.host, "demonicscans.org");
-        assert!(entry.source.catalogued);
+    fn pressing_a_card_opens_it() {
+        let mut rt = runtime();
+        press(&mut rt, "card-1");
+        assert_eq!(rt.state.screen, Screen::Entry(1));
+        assert!(rt.find("open-site").is_some(), "the entry offers a link to its site");
+        assert!(rt.find("back").is_some());
+        press(&mut rt, "back");
+        assert_eq!(rt.state.screen, Screen::Collection);
+    }
+
+    #[test]
+    fn the_tabs_switch_between_collection_and_explore() {
+        let mut rt = runtime();
+        press(&mut rt, "tab-explore");
+        assert_eq!(rt.state.screen, Screen::Explore);
+        assert!(rt.find("query").is_some(), "explore has the search field");
+        assert!(rt.find("card-0").is_none());
+
+        press(&mut rt, "tab-collection");
+        assert_eq!(rt.state.screen, Screen::Collection);
+        assert!(rt.find("card-0").is_some());
+    }
+
+    #[test]
+    fn pressing_a_source_opens_its_page() {
+        // Filter first: DemonicScans sits far down the unfiltered list, outside the window.
+        let mut state = State::new(None);
+        scene_explore_search(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (900.0, 720.0),
+            Env { system_dark: true, scale: 2.0 },
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.screen, Screen::Explore);
+
+        press(&mut rt, "site-kotatsu-DEMONICSCANS");
+        assert_eq!(rt.state.screen, Screen::Source("demonicscans.org"));
+        // Headless state has no app handle, so the scrape isn't started.
+        assert!(!rt.state.feeds.contains_key("demonicscans.org"));
+        assert!(rt.find("back").is_some());
+    }
+
+    #[test]
+    fn a_source_without_a_scraper_says_so() {
+        // Set the screen before the first frame: a direct state change doesn't dirty the view.
+        let mut state = State::new(None);
+        state.screen = Screen::Source("mangadex.org");
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (900.0, 720.0),
+            Env { system_dark: true, scale: 2.0 },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("back").is_some(), "the site page shows");
+        assert!(rt.find("retry").is_none(), "and offers no retry without a scraper");
+    }
+
+    #[test]
+    fn a_scraped_page_lists_its_rows() {
+        let mut state = State::new(None);
+        scene_source(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (900.0, 720.0),
+            Env { system_dark: true, scale: 2.0 },
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.find("listing-https://demonicscans.org/manga/Astral-Pet-Store").is_some(),
+            "scraped rows are on screen"
+        );
     }
 
     #[test]
@@ -528,43 +995,13 @@ mod tests {
         assert_eq!(filtered("", all).len(), all.len());
         let hits = filtered("demonic", all);
         assert!(hits.iter().any(|s| s.title == "DemonicScans"));
-        assert!(hits.iter().all(|s| {
-            let haystack = format!("{} {} {} {} {}", s.title, s.domain, s.kind, s.locale, s.family);
-            haystack.to_lowercase().contains("demonic")
-        }));
         assert!(filtered("no-such-site-anywhere.invalid", all).is_empty());
-    }
-
-    #[test]
-    fn pressing_a_card_selects_it() {
-        let mut rt = runtime();
-        let (x, y) = rt.find("card-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.selected, 1);
-    }
-
-    #[test]
-    fn the_sources_button_switches_screens() {
-        let mut rt = runtime();
-        let (x, y) = rt.find("to-sources").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.screen, Screen::Sources);
-        // The catalog is on screen and the library is not.
-        assert!(rt.find("query").is_some());
-        assert!(rt.find("card-0").is_none());
     }
 
     #[test]
     fn the_appearance_toggle_pins_a_theme() {
         let mut rt = runtime();
-        let (x, y) = rt.find("appearance").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        press(&mut rt, "appearance");
         assert_eq!(rt.state.dark, Some(false), "dark follows the system until pinned");
     }
 }

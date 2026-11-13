@@ -33,25 +33,35 @@ Rune draws, lays out, animates and renders everything itself (GPU), so there is 
 
 ```sh
 cargo run           # open the window
-cargo test          # headless view tests (screens, presses, search, theme toggle)
-cargo run -- --snap demo/library.png --scene library            # render headlessly
-cargo run -- --snap demo/library-light.png --scene light
-cargo run -- --snap demo/sources.png --scene sources
-cargo run -- --snap demo/sources-search.png --scene sources-search
+cargo test          # headless view + parser tests
+cargo test -- --ignored   # the one test that hits demonicscans.org
+cargo run -- --snap demo/library.png --scene collection     # render headlessly
+cargo run -- --snap demo/entry.png --scene entry
+cargo run -- --snap demo/explore.png --scene explore
+cargo run -- --snap demo/source.png --scene source
 ```
 
-Scenes live in `main()`'s `AppSpec`; `sources-search` renders the catalog with `demonic` typed in.
+Scenes live in `main()`'s `AppSpec`, one per screen; the `source` scene fakes its page so the
+snapshot doesn't depend on the network.
 
 ## Screens
 
-**Library** — the cards. Click one to select it; the source line says where it came from and tints
-hosts the catalog knows.
+Two tabs, top left, plus the appearance toggle on the right:
 
-**Sources** — every site in the generated catalog, searchable by name, host, kind, locale or catalog
-(`Sources` / `Library` in the top right switches). Rows are a directory, not buttons: pulling a
-site's actual manga list needs a scraper layer, which isn't wired yet.
+**Collection** — your entries as cards. Pressing a card opens the entry: big cover, title, media,
+description, where it came from, and **Open on site** (opens the host in the browser). Favorites,
+status, progress and lists aren't modelled yet — this is where they'll live.
 
-![The sources screen, dark](demo/sources.png)
+**Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog. Pressing a
+site opens its page:
+
+- With a scraper (DemonicScans today) it fetches the site's **latest updates** on a worker thread
+  and lists them — title, newest chapter, and a press to open the series on the site. Retry is
+  offered when the fetch fails.
+- Without one it says so, and shows what the catalog knows instead of pretending.
+
+Site badges are initial letters for now (the catalogs carry no icon URLs); real favicons are a
+follow-up.
 
 Scenes live in `main()`'s `AppSpec`: `library` selects the second entry, `light` also pins the
 light appearance.
@@ -98,11 +108,25 @@ them. Both upstream repos are archived, so this is a snapshot of their last stat
 `Source::catalog(host)`, so a site that appears in the catalog is a site the app already knows how to
 show. NSFW-typed Kotatsu entries are dropped at generation time.
 
+## Scrapers
+
+`src/scrape.rs` holds the per-site rules. `scrape::supported(domain)` says whether a site has one;
+`scrape::latest(domain)` returns its newest series as `Listing { title, url, chapter, cover }`.
+
+Only **DemonicScans** is wired: it splits `lastupdates.php` on `updates-element border-box` blocks and
+reads the series link, `<h2>` title, `chplinks` chapter and cover `img` from each. It runs on a
+worker thread (`State::load`), and the result lands through `AppHandle::update`; pages are cached per
+host, with a Retry button on failure.
+
+Adding a site means adding its rule here and its domain to `supported`. The archived Kotatsu parsers
+are Kotlin, so nothing is imported from them — the catalog only tells us which sites exist.
+
 ## Layout
 
 ```
-src/main.rs   state, view, card, theme toggle, headless tests
+src/main.rs   state, screens (collection/entry/explore/source), cards, scraped rows, tests
 src/sources.rs catalog loader (all / len / by_domain / by_kind) + tests
+src/scrape.rs per-site scrapers (DemonicScans) + parser tests
 assets/sources.json  generated catalog of sites
 scripts/gen-sources.ps1  regenerates the catalog from upstream
 demo/         stills rendered with `--snap`
