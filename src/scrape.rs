@@ -22,6 +22,33 @@ pub struct Listing {
     pub cover: String,
 }
 
+/// A search hit: enough to resolve an entry to a series page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub title: String,
+    pub url: String,
+    pub cover: String,
+}
+
+/// One chapter of a series.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Chapter {
+    /// What the site calls it, e.g. `Chapter 137`.
+    pub label: String,
+    /// Absolute URL of the chapter page.
+    pub url: String,
+}
+
+/// A parsed series page: the cover and the whole chapter list.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Series {
+    pub url: String,
+    pub title: String,
+    /// Absolute URL of the cover image.
+    pub cover: String,
+    pub chapters: Vec<Chapter>,
+}
+
 /// Whether a site has a scraper (and so a browsable screen).
 pub fn supported(domain: &str) -> bool {
     matches!(domain, "demonicscans.org")
@@ -36,6 +63,127 @@ pub fn latest(domain: &str) -> Result<Vec<Listing>, String> {
         }
         other => Err(format!("No scraper for {other} yet")),
     }
+}
+
+/// Finds a series on the site by title.
+pub fn search(domain: &str, query: &str) -> Result<Vec<Hit>, String> {
+    match domain {
+        "demonicscans.org" => {
+            let page = get(&format!(
+                "https://demonicscans.org/search.php?manga={}",
+                encode(query)
+            ))?;
+            Ok(parse_demonic_search(&page))
+        }
+        other => Err(format!("No scraper for {other} yet")),
+    }
+}
+
+/// Reads a series page: its cover and every chapter it lists.
+pub fn series(domain: &str, url: &str) -> Result<Series, String> {
+    match domain {
+        "demonicscans.org" => {
+            let page = get(url)?;
+            parse_demonic_series(url, &page)
+        }
+        other => Err(format!("No scraper for {other} yet")),
+    }
+}
+
+/// Downloads an image and decodes it to straight-alpha RGBA, `(width, height, pixels)`.
+pub fn cover_rgba(url: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    rgba_from_bytes(&get_bytes(url)?)
+}
+
+/// Decodes image bytes (webp, jpeg, png…) to straight-alpha RGBA.
+pub fn rgba_from_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("could not decode the cover: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w, h, rgba.into_raw()))
+}
+
+/// The same download as `cover_rgba`, keeping the encoded bytes for the local cache.
+pub fn cover_bytes(url: &str) -> Result<Vec<u8>, String> {
+    get_bytes(url)
+}
+
+/// Distinctive search words for a title, longest first: the site matches a substring, so one
+/// strong word ("survival") finds more than the whole title does.
+pub fn queries(title: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "of", "in", "a", "an", "and", "to", "my", "is", "at", "for", "on", "with", "from",
+    ];
+    let mut words: Vec<String> = Vec::new();
+    for word in title.split(|c: char| !c.is_alphanumeric()) {
+        let w = word.to_lowercase();
+        if w.len() < 4 || STOP.contains(&w.as_str()) || words.contains(&w) {
+            continue;
+        }
+        words.push(w);
+    }
+    words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    words.truncate(3);
+    words
+}
+
+/// How many of the title's words a hit's title contains.
+fn score(hit: &Hit, title: &str) -> usize {
+    let candidate = hit.title.to_lowercase();
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_lowercase())
+        .filter(|w| candidate.contains(w.as_str()))
+        .count()
+}
+
+/// The hit closest to `title`, by word overlap.
+pub fn best_hit<'a>(hits: &'a [Hit], title: &str) -> Option<&'a Hit> {
+    hits.iter().max_by_key(|h| score(h, title))
+}
+
+/// Resolves a title to a series page, trying a few distinctive words.
+pub fn search_best(domain: &str, title: &str) -> Result<Option<Hit>, String> {
+    let mut best: Option<(usize, Hit)> = None;
+    for query in queries(title) {
+        let hits = search(domain, &query)?;
+        let Some(hit) = best_hit(&hits, title) else { continue };
+        let s = score(hit, title);
+        if best.as_ref().is_none_or(|(best_score, _)| s > *best_score) {
+            best = Some((s, hit.clone()));
+        }
+        if s >= 4 {
+            break;
+        }
+    }
+    Ok(best.map(|(_, hit)| hit))
+}
+
+fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    ureq::get(url)
+        .set("User-Agent", "otaku-tracker/0.1 (+personal library)")
+        .timeout(std::time::Duration::from_secs(25))
+        .call()
+        .map_err(|e| describe(&e))?
+        .into_reader()
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read the image: {e}"))?;
+    Ok(buf)
+}
+
+/// Percent-encodes a search query.
+fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn get(url: &str) -> Result<String, String> {
@@ -80,6 +228,66 @@ fn parse_demonic(body: &str) -> Vec<Listing> {
 
 fn capture(re: &Regex, haystack: &str) -> Option<String> {
     re.captures(haystack).map(|c| c[1].trim().to_string())
+}
+
+/// Parses DemonicScans' `/search.php?manga=` fragment.
+fn parse_demonic_search(body: &str) -> Vec<Hit> {
+    let mut out = Vec::new();
+    for block in body.split("<a href=\"/manga/").skip(1) {
+        let Some(end) = block.find('"') else { continue };
+        let slug = &block[..end];
+        let rest = &block[end..];
+        let title = capture(search_title(), rest)
+            .map(|t| unescape(&strip_tags(&t)))
+            .unwrap_or_default();
+        if title.is_empty() || slug.is_empty() {
+            continue;
+        }
+        let cover = capture(img(), rest).unwrap_or_default();
+        out.push(Hit {
+            title,
+            url: format!("https://demonicscans.org/manga/{slug}"),
+            cover: absolute(&cover),
+        });
+        if out.len() == 15 {
+            break;
+        }
+    }
+    out
+}
+
+/// Parses a DemonicScans series page into its cover and chapters.
+fn parse_demonic_series(url: &str, body: &str) -> Result<Series, String> {
+    let (cover, title) = match series_cover().captures(body) {
+        Some(c) => (absolute(c[1].trim()), unescape(&strip_tags(&c[2]))),
+        None => (String::new(), String::new()),
+    };
+
+    let list = body
+        .split("id=\"chapters-list\"")
+        .nth(1)
+        .ok_or("the page has no chapter list")?;
+
+    let mut found: Vec<Chapter> = Vec::new();
+    for c in chapters().captures_iter(list) {
+        let href = c[1].trim();
+        let label = unescape(&strip_tags(&c[2]));
+        if label.is_empty() || found.iter().any(|x: &Chapter| x.url == absolute(href)) {
+            continue;
+        }
+        found.push(Chapter { label, url: absolute(href) });
+    }
+
+    if found.is_empty() {
+        return Err("the page lists no chapters".to_string());
+    }
+
+    Ok(Series {
+        url: url.to_string(),
+        title,
+        cover,
+        chapters: found,
+    })
 }
 
 fn absolute(url: &str) -> String {
@@ -137,6 +345,26 @@ fn img() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"<img src="([^"]+)""#).unwrap())
 }
 
+fn search_title() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<div>([^<]+)</div>").unwrap())
+}
+
+/// The cover image and its alt text, e.g. `<img class="border-box" … src="…thumbnails/x.jpg" alt="X">`.
+fn series_cover() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"<img[^>]*src="([^"]*thumbnails[^"]*)"[^>]*alt="([^"]*)""#).unwrap())
+}
+
+/// One chapter anchor inside `#chapters-list`.
+fn chapters() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"<a\s+href="(/chaptered\.php\?[^"]+)"\s+class="chplinks"[^>]*>\s*([^<]+)"#)
+            .unwrap()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +418,67 @@ document.write('');
         assert!(items.len() > 10, "got {} rows", items.len());
         assert!(items.iter().all(|l| l.url.starts_with("https://demonicscans.org/manga/")));
         assert!(items.iter().any(|l| !l.chapter.is_empty()));
+    }
+
+    const SEARCH: &str = r#"
+<a href="/manga/Survival-Story-of-a-Sword-King-in-a-Fantasy-World">
+   <li class="flex flex-row">
+      <img src="https://readermc.org/images/thumbnails/Survival Story of a Sword King.jpg" class="search-thumb">
+      <div><div>Survival Story of a Sword King in a Fantasy World</div></div>
+   </li>
+</a>
+<a href="/manga/Devil-Sword-King">
+   <li><img src="https://readermc.org/images/thumbnails/Devil Sword King.webp" class="search-thumb">
+   <div><div>Devil Sword King</div></div></li>
+</a>
+"#;
+
+    const SERIES: &str = r#"
+<div class="manga-page">
+  <div class="center-align"><img class="border-box" onerror="errorimg(this)" src="https://readermc.org/images/thumbnails/Kunlun.jpg" alt="Kunlun &amp; Co"></div>
+  <a id="read-first" href="/chaptered.php?manga=1&chapter=9"><li>Read First Chap</li></a>
+</div>
+<div id="chapters-container">
+  <h2>2 Chapters Available</h2>
+  <div id="chapters-list">
+    <li><a  href="/chaptered.php?manga=1&chapter=9" class="chplinks" title="x"> Chapter 9 </a><li>2026-11-13</li></li>
+    <li><a  href="/chaptered.php?manga=1&chapter=8" class="chplinks" title="y"> Chapter 8 </a><li>2026-11-06</li></li>
+  </div>
+</div>
+"#;
+
+    #[test]
+    fn parses_search_hits() {
+        let hits = parse_demonic_search(SEARCH);
+        assert_eq!(hits.len(), 2, "{hits:#?}");
+        assert_eq!(hits[0].title, "Survival Story of a Sword King in a Fantasy World");
+        assert_eq!(hits[0].url, "https://demonicscans.org/manga/Survival-Story-of-a-Sword-King-in-a-Fantasy-World");
+        assert_eq!(hits[1].url, "https://demonicscans.org/manga/Devil-Sword-King");
+    }
+
+    #[test]
+    fn parses_a_series_page_into_its_chapters() {
+        let s = parse_demonic_series("https://demonicscans.org/manga/Kunlun", SERIES).unwrap();
+        assert_eq!(s.title, "Kunlun & Co");
+        assert_eq!(s.cover, "https://readermc.org/images/thumbnails/Kunlun.jpg");
+        assert_eq!(s.chapters.len(), 2, "{:#?}", s.chapters);
+        assert_eq!(s.chapters[0].label, "Chapter 9");
+        assert_eq!(s.chapters[0].url, "https://demonicscans.org/chaptered.php?manga=1&chapter=9");
+        assert!(parse_demonic_series("x", "<div>nothing</div>").is_err());
+    }
+
+    /// Hits the network: resolves the Sword King entry to its page and reads its chapters.
+    #[test]
+    #[ignore]
+    fn live_demonic_scans_series_has_chapters() {
+        let hits = search("demonicscans.org", "sword king").expect("search works");
+        assert!(hits.iter().any(|h| h.title.contains("Sword King")), "{hits:#?}");
+        let first = &hits[0];
+        let s = series("demonicscans.org", &first.url).expect("series page parses");
+        assert!(s.chapters.len() > 5, "got {} chapters", s.chapters.len());
+        assert!(s.cover.contains("thumbnails"));
+        let (w, h, rgba) = cover_rgba(&s.cover).expect("cover decodes");
+        assert!(w > 50 && h > 50);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
     }
 }

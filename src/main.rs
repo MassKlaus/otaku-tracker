@@ -4,6 +4,7 @@
 //! `cargo run` opens the window. `cargo run -- --snap library.png --scene library` renders the
 //! same view headlessly, which is how the layout gets checked without a display.
 
+mod cache;
 mod scrape;
 mod sources;
 
@@ -11,7 +12,8 @@ use std::collections::HashMap;
 
 use rune::tok::{self, type_};
 use rune::{
-    AppHandle, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+    AppHandle, AppSpec, Color, Cx, El, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row,
+    text, text_input,
 };
 
 /// What kind of thing an entry is. Picks the cover tint and the label on the card.
@@ -93,6 +95,18 @@ enum Feed {
     Failed(String),
 }
 
+/// A series opened for reading: its cover (filled in from a worker thread) and the chapter scrape.
+struct Reader {
+    cover: Pixels,
+    state: ReadState,
+}
+
+enum ReadState {
+    Loading,
+    Ready(Box<scrape::Series>),
+    Failed(String),
+}
+
 /// Which screen is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
@@ -113,14 +127,17 @@ struct State {
     query: TextEdit,
     /// Scraped pages, by host. `Loading` means a worker thread is on it.
     feeds: HashMap<String, Feed>,
+    /// Series opened for reading, by entry index.
+    readers: HashMap<usize, Reader>,
+    /// Covers already decoded from the local cache or a finished read, by entry index.
+    covers: HashMap<usize, Pixels>,
     /// The app handle, for waking the UI from a scrape. `None` in headless tests.
     handle: Option<AppHandle<State>>,
 }
 
 impl State {
     fn new(handle: Option<AppHandle<State>>) -> Self {
-        Self {
-            entries: vec![
+        let entries = vec![
                 Entry {
                     title: "Frieren: Beyond Journey's End",
                     description: "A mage and her old party retrace a ten-year journey, one quiet \
@@ -156,14 +173,74 @@ impl State {
                     source: Source::MANUAL,
                     cover_mark: "BL",
                 },
-            ],
+        ];
+
+        // Covers decoded on an earlier run live in the cache; show them without any network.
+        let mut covers = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if !entry.source.catalogued || !scrape::supported(entry.source.host) {
+                continue;
+            }
+            if let Some(bytes) = cache::load_cover(entry.source.host, entry.title) {
+                let pixels = Pixels::new();
+                show_cover(&pixels, &bytes);
+                if pixels.size().0 > 0 {
+                    covers.insert(index, pixels);
+                }
+            }
+        }
+
+        Self {
+            entries,
             selected: 0,
             dark: None,
             screen: Screen::Collection,
             query: TextEdit::new(""),
             feeds: HashMap::new(),
+            readers: HashMap::new(),
+            covers,
             handle,
         }
+    }
+
+    /// Opens an entry, and starts reading its chapters when the source has a scraper.
+    fn open_entry(&mut self, index: usize) {
+        if self.readers.contains_key(&index) {
+            return;
+        }
+        let Some(entry) = self.entries.get(index) else { return };
+        let domain = entry.source.host;
+        if !entry.source.catalogued || !scrape::supported(domain) {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else { return };
+        let title = entry.title.to_string();
+        let cover = self.covers.get(&index).cloned().unwrap_or_else(Pixels::new);
+        self.covers.insert(index, cover.clone());
+        self.readers.insert(
+            index,
+            Reader { cover: cover.clone(), state: ReadState::Loading },
+        );
+        std::thread::spawn(move || {
+            let outcome = read_series(domain, &title, &cover);
+            handle.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(reader) = s.readers.get_mut(&index) {
+                    reader.state = match outcome {
+                        Ok(series) => ReadState::Ready(Box::new(series)),
+                        Err(e) => ReadState::Failed(e),
+                    };
+                }
+            });
+        });
+    }
+
+    /// Drops the cached copy and reads the site again.
+    fn refresh_entry(&mut self, index: usize) {
+        if let Some(entry) = self.entries.get(index) {
+            cache::forget(entry.source.host, entry.title);
+        }
+        self.readers.remove(&index);
+        self.open_entry(index);
     }
 
     /// Starts a scrape for `domain` unless one is cached or already running.
@@ -195,8 +272,40 @@ impl State {
     }
 }
 
-fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = s.dark.unwrap_or_else(|| cx.system_dark());
+/// Worker-thread body: the cached series first, then the site.
+fn read_series(domain: &str, title: &str, cover: &Pixels) -> Result<scrape::Series, String> {
+    if let Some(series) = cache::load_series(domain, title) {
+        match cache::load_cover(domain, title) {
+            Some(bytes) => show_cover(cover, &bytes),
+            None => fetch_cover(domain, title, &series, cover),
+        }
+        return Ok(series);
+    }
+    let hit = scrape::search_best(domain, title)?
+        .ok_or_else(|| format!("{domain} has no match for \"{title}\""))?;
+    let series = scrape::series(domain, &hit.url)?;
+    cache::save_series(domain, title, &series);
+    fetch_cover(domain, title, &series, cover);
+    Ok(series)
+}
+
+fn fetch_cover(domain: &str, title: &str, series: &scrape::Series, cover: &Pixels) {
+    if series.cover.is_empty() {
+        return;
+    }
+    if let Ok(bytes) = scrape::cover_bytes(&series.cover) {
+        cache::save_cover(domain, title, &bytes);
+        show_cover(cover, &bytes);
+    }
+}
+
+fn show_cover(pixels: &Pixels, bytes: &[u8]) {
+    if let Ok((w, h, rgba)) = scrape::rgba_from_bytes(bytes) {
+        pixels.set(w, h, rgba);
+    }
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {    let dark = s.dark.unwrap_or_else(|| cx.system_dark());
     let t = tok::theme(dark);
 
     let body = match s.screen {
@@ -293,11 +402,10 @@ fn tab_bar(s: &State, t: &tok::Theme) -> El {
 
 /// The collection: one card per entry, in a scroll column.
 fn collection(s: &State, dark: bool, t: &tok::Theme) -> El {
-    let cards = s
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| card(e, i, i == s.selected, dark, t));
+    let cards = s.entries.iter().enumerate().map(|(i, e)| {
+        let cover = s.readers.get(&i).map(|r| &r.cover).or_else(|| s.covers.get(&i)).filter(|p| p.size().0 > 0);
+        card(e, i, i == s.selected, dark, t, cover)
+    });
 
     viewport(col().w_full().gap(10.0).children(cards))
 }
@@ -386,17 +494,29 @@ fn entry(s: &State, index: usize, dark: bool, t: &tok::Theme) -> El {
     let accent = tok::accent(e.media.accent(), dark);
     let ink = rune::oklch(0.99, 0.0, 0.0);
 
-    let cover = el()
-        .size(170.0, 226.0)
-        .radius(tok::radius::MD)
-        .fill(accent)
-        .gradient(accent, rune::oklch(0.3, 0.02, 265.0))
-        .center()
-        .child(
-            text(e.cover_mark)
-                .font(tok::TextStyle::new(44.0, 700.0))
-                .color(ink),
-        );
+    let cover_pixels = s
+        .readers
+        .get(&index)
+        .map(|r| &r.cover)
+        .or_else(|| s.covers.get(&index))
+        .filter(|p| p.size().0 > 0);
+    let cover = match cover_pixels {
+        Some(pixels) => el()
+            .size(170.0, 226.0)
+            .radius(tok::radius::MD)
+            .pixels_fit(pixels, SurfaceFit::Fill),
+        None => el()
+            .size(170.0, 226.0)
+            .radius(tok::radius::MD)
+            .fill(accent)
+            .gradient(accent, rune::oklch(0.3, 0.02, 265.0))
+            .center()
+            .child(
+                text(e.cover_mark)
+                    .font(tok::TextStyle::new(44.0, 700.0))
+                    .color(ink),
+            ),
+    };
 
     let open = match e.source.home() {
         Some(url) => el()
@@ -459,8 +579,112 @@ fn entry(s: &State, index: usize, dark: bool, t: &tok::Theme) -> El {
             .w_full()
             .gap(18.0)
             .child(back_chip("Collection", Screen::Collection, t))
-            .child(row().w_full().gap(20.0).items_start().child(cover).child(details)),
+            .child(row().w_full().gap(20.0).items_start().child(cover).child(details))
+            .child(chapters(s, index, t)),
     )
+}
+
+/// The chapter list for an entry, or the state of reading it.
+fn chapters(s: &State, index: usize, t: &tok::Theme) -> El {
+    let Some(reader) = s.readers.get(&index) else { return el() };
+    match &reader.state {
+        ReadState::Loading => notice(
+            "Reading the chapters…".to_string(),
+            format!(
+                "Parsing {} and its chapter list. The result and the cover are kept in {}, so the \
+                 next open needs no network.",
+                s.entries[index].source.host,
+                cache::location().display()
+            ),
+            t,
+        ),
+        ReadState::Failed(e) => col()
+            .w_full()
+            .gap(10.0)
+            .child(notice("Couldn't read the chapters".to_string(), e.clone(), t))
+            .child(
+                row().gap(8.0).child(
+                    el()
+                        .key("retry-chapters")
+                        .role("button")
+                        .label("Try again")
+                        .focusable(true)
+                        .self_start()
+                        .px(12.0)
+                        .py(7.0)
+                        .radius(tok::radius::SM)
+                        .fill(t.control_track)
+                        .hover(t.hover)
+                        .press_scale(0.97)
+                        .on_press(move |s: &mut State| s.refresh_entry(index))
+                        .child(text("Try again").font(type_::LABEL).color(t.text)),
+                ),
+            ),
+        ReadState::Ready(series) => {
+            let header = row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    text(format!("{} chapters", series.chapters.len()))
+                        .font(tok::TextStyle::new(14.0, 600.0))
+                        .color(t.text),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el()
+                        .key("refresh-chapters")
+                        .role("button")
+                        .label("Refresh chapters")
+                        .focusable(true)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(tok::radius::SM)
+                        .fill(t.control_track)
+                        .hover(t.hover)
+                        .press_scale(0.97)
+                        .on_press(move |s: &mut State| s.refresh_entry(index))
+                        .child(
+                            text("Refresh")
+                                .font(tok::TextStyle::new(11.5, 500.0))
+                                .color(t.text_secondary),
+                        ),
+                );
+
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(header)
+                .children(series.chapters.iter().map(|c| chapter_row(c, t)))
+        }
+    }
+}
+
+/// One chapter: its label, and a press to open it on the site.
+fn chapter_row(c: &scrape::Chapter, t: &tok::Theme) -> El {
+    let url = c.url.clone();
+    row()
+        .key(format!("chapter-{}", c.url))
+        .role("button")
+        .label(c.label.as_str())
+        .focusable(true)
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(tok::radius::SM)
+        .hover(t.hover)
+        .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            let _ = tx.open_url(&url);
+        })
+        .child(
+            text(c.label.as_str())
+                .font(tok::TextStyle::new(13.0, 500.0))
+                .color(t.text),
+        )
+        .child(el().grow(1.0))
+        .child(text("Open").font(type_::LABEL).color(t.text_secondary))
 }
 
 /// A site page: what the scraper (or the catalog) knows about it.
@@ -708,21 +932,34 @@ fn kind_summary() -> String {
 }
 
 /// One library card: cover thumbnail, title, short description, and where it came from.
-fn card(e: &Entry, index: usize, selected: bool, dark: bool, t: &tok::Theme) -> El {
+fn card(
+    e: &Entry,
+    index: usize,
+    selected: bool,
+    dark: bool,
+    t: &tok::Theme,
+    cover_pixels: Option<&Pixels>,
+) -> El {
     let accent = tok::accent(e.media.accent(), dark);
     let cover_ink = rune::oklch(0.99, 0.0, 0.0);
 
-    let cover = el()
-        .size(78.0, 104.0)
-        .radius(tok::radius::SM)
-        .fill(accent)
-        .gradient(accent, rune::oklch(0.3, 0.02, 265.0))
-        .center()
-        .child(
-            text(e.cover_mark)
-                .font(tok::TextStyle::new(22.0, 700.0))
-                .color(cover_ink),
-        );
+    let cover = match cover_pixels {
+        Some(pixels) => el()
+            .size(78.0, 104.0)
+            .radius(tok::radius::SM)
+            .pixels_fit(pixels, SurfaceFit::Fill),
+        None => el()
+            .size(78.0, 104.0)
+            .radius(tok::radius::SM)
+            .fill(accent)
+            .gradient(accent, rune::oklch(0.3, 0.02, 265.0))
+            .center()
+            .child(
+                text(e.cover_mark)
+                    .font(tok::TextStyle::new(22.0, 700.0))
+                    .color(cover_ink),
+            ),
+    };
 
     let footer = row()
         .w_full()
@@ -781,6 +1018,7 @@ fn card(e: &Entry, index: usize, selected: bool, dark: bool, t: &tok::Theme) -> 
         .on_press(move |s: &mut State| {
             s.selected = index;
             s.screen = Screen::Entry(index);
+            s.open_entry(index);
         })
         .child(cover)
         .child(body)
@@ -820,6 +1058,29 @@ fn scene_light(s: &mut State) {
 
 fn scene_entry(s: &mut State) {
     s.screen = Screen::Entry(1);
+    let title = "The Survival Story of the Sword King in Another World";
+    let cover = Pixels::new();
+    // A snapshot uses the cached cover when the ignored live test has fetched it.
+    if let Some(bytes) = cache::load_cover("demonicscans.org", title) {
+        show_cover(&cover, &bytes);
+    }
+    let chapter = |n: u32| scrape::Chapter {
+        label: format!("Chapter {n}"),
+        url: format!("https://demonicscans.org/chaptered.php?manga=1&chapter={n}"),
+    };
+    s.readers.insert(
+        1,
+        Reader {
+            cover,
+            state: ReadState::Ready(Box::new(scrape::Series {
+                url: "https://demonicscans.org/manga/Survival-Story-of-a-Sword-King-in-a-Fantasy-World"
+                    .to_string(),
+                title: "Survival Story of a Sword King in a Fantasy World".to_string(),
+                cover: String::new(),
+                chapters: (228..=232).rev().map(chapter).collect(),
+            })),
+        },
+    );
 }
 
 fn scene_explore(s: &mut State) {
@@ -973,8 +1234,22 @@ mod tests {
     }
 
     #[test]
-    fn a_scraped_page_lists_its_rows() {
+    fn the_entry_screen_lists_chapters() {
         let mut state = State::new(None);
+        scene_entry(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (900.0, 720.0),
+            Env { system_dark: true, scale: 2.0 },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("chapter-https://demonicscans.org/chaptered.php?manga=1&chapter=231").is_some());
+        assert!(rt.find("refresh-chapters").is_some());
+    }
+
+    #[test]
+    fn a_scraped_page_lists_its_rows() {        let mut state = State::new(None);
         scene_source(&mut state);
         let mut rt = Runtime::new(
             state,
@@ -1003,5 +1278,21 @@ mod tests {
         let mut rt = runtime();
         press(&mut rt, "appearance");
         assert_eq!(rt.state.dark, Some(false), "dark follows the system until pinned");
+    }
+
+    /// End to end against the live site: search → series page → chapters → cover, then cache.
+    #[test]
+    #[ignore]
+    fn reads_the_sword_king_from_the_site() {
+        let title = "The Survival Story of the Sword King in Another World";
+        let cover = Pixels::new();
+        let series = read_series("demonicscans.org", title, &cover).expect("reads the series");
+        assert!(series.chapters.len() > 50, "got {} chapters", series.chapters.len());
+        assert!(series.chapters[0].url.contains("chaptered.php"));
+        assert!(cover.size().0 > 100, "the cover decodes: {:?}", cover.size());
+
+        // Second read comes from the local cache, not the network.
+        let again = read_series("demonicscans.org", title, &Pixels::new()).expect("reads the cache");
+        assert_eq!(again.chapters, series.chapters);
     }
 }
