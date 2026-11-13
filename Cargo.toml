@@ -1,0 +1,22 @@
+[package]
+name = "otaku-tracker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Rune is pre-release: pin a rev of `dev`, which is never rewritten.
+rune = { git = "https://github.com/anomalyco/rune", rev = "f545a88e46db435691136029a40e0db65cf91c9f" }
+
+# Rune builds against patched copies of four published crates (GPU present rects on DX12, a faster
+# window add on Windows, bidi/shaping fixes, and accessibility headings). A dependency's `[patch]`
+# doesn't apply to the workspace that depends on it, so every app that builds Rune patches them too.
+# These are the copies from rune@f545a88 `vendor/`, with their `.patch` files alongside for `diff`.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+winit = { path = "vendor/winit" }
+parley_engine = { path = "vendor/parley_engine" }
+accesskit_windows = { path = "vendor/accesskit_windows" }
+
+[profile.dev]
+opt-level = 1
