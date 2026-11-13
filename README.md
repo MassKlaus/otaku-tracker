@@ -33,26 +33,43 @@ Rune draws, lays out, animates and renders everything itself (GPU), so there is 
 
 ```sh
 cargo run           # open the window
-cargo test          # headless view tests (presses, selection, theme toggle)
-cargo run -- --snap demo/library.png --scene library    # render headlessly
+cargo test          # headless view tests (screens, presses, search, theme toggle)
+cargo run -- --snap demo/library.png --scene library            # render headlessly
 cargo run -- --snap demo/library-light.png --scene light
+cargo run -- --snap demo/sources.png --scene sources
+cargo run -- --snap demo/sources-search.png --scene sources-search
 ```
+
+Scenes live in `main()`'s `AppSpec`; `sources-search` renders the catalog with `demonic` typed in.
+
+## Screens
+
+**Library** — the cards. Click one to select it; the source line says where it came from and tints
+hosts the catalog knows.
+
+**Sources** — every site in the generated catalog, searchable by name, host, kind, locale or catalog
+(`Sources` / `Library` in the top right switches). Rows are a directory, not buttons: pulling a
+site's actual manga list needs a scraper layer, which isn't wired yet.
+
+![The sources screen, dark](demo/sources.png)
 
 Scenes live in `main()`'s `AppSpec`: `library` selects the second entry, `light` also pins the
 light appearance.
 
 ## What's on screen
 
-The first card is the unit everything else will be built from:
+The card is the unit everything else is built from:
 
 - **Thumbnail** — the manual cover / volume art, a tinted placeholder for now (`cover_mark`).
 - **Title** and a **short description** (two lines, truncated).
 - **Source** — the site's icon stand-in, its name, and its host, e.g. `MangaDex · mangadex.org`.
   Manual entries say `Added by hand` instead. A host the source catalog knows is tinted (MangaDex
   above); a free-form one stays muted.
+- **Media** — Anime / Manga / Manhwa / Manual, which also picks the cover tint.
 
-`Entry` and `Source` in `src/main.rs` are the shape the rest of the app (storage, sync, scrapers)
-will read from; `Media` picks the accent tint and the label on the right of each card.
+The four demo entries: Frieren (Crunchyroll, free-form), *The Survival Story of the Sword King in
+Another World* (DemonicScans, from the catalog), *The Beginning After the End* (MangaDex, from the
+catalog), and BLAME! (manual).
 
 ## Sources
 

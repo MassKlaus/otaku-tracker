@@ -80,7 +80,7 @@ foreach ($ext in $index) {
     }
 }
 
-$sites = $sites | Sort-Object family, kind, title
+$sites = $sites | Sort-Object -Property @{ Expression = { $_.title.ToLowerInvariant() } }
 $out = Join-Path $root 'assets\sources.json'
 New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 $json = ConvertTo-Json -InputObject @($sites) -Depth 5
