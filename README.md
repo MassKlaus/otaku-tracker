@@ -58,9 +58,13 @@ description, where it came from, **Open on site**, and — for a source with a s
 **Download** takes 1, 5, 10 or all of the newest chapters: page images are fetched four at a time on
 worker threads, written under the local cache, and the progress line counts chapters and pages. One
 batch runs per entry (a second press is ignored while it runs), so progress never restarts mid-batch. A downloaded
-chapter's row becomes **Read**, which opens the reader: one page at a time at its own size, scrolling
-long webtoon strips, with page and chapter navigation. Rows still offer **Open** for the browser, and
-**Refresh** re-reads the site. Favorites, status, progress and lists aren't modelled yet.
+chapter's row becomes **Read**, which opens the reader, with three layouts picked in the reader:
+**Manga** (one whole page, right to left), **Comic** (one whole page, left to right) and **Webtoon**
+(a vertical strip, the default). Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
+closes the reader. Pages after the current one are preloaded one at a time (the current page plus
+eight ahead), so turning is instant without holding a whole chapter in memory. Rows still offer
+**Open** for the browser, and **Refresh** re-reads the site. Favorites, status, progress and lists
+aren't modelled yet.
 
 ![The reader, showing a page from the local cache](demo/reader.png)
 

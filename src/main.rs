@@ -17,8 +17,8 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 
 use rune::tok::{self, type_};
 use rune::{
-    AppHandle, AppSpec, Color, Cx, El, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row,
-    text, text_input,
+    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
+    el, row, text, text_input,
 };
 
 /// What kind of thing an entry is. Picks the cover tint and the label on the card.
@@ -129,6 +129,18 @@ struct Downloads {
     error: Option<String>,
 }
 
+/// How the reader lays a chapter out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReadMode {
+    /// One page at a time, turning right to left.
+    Manga,
+    /// One page at a time, turning left to right.
+    Comic,
+    /// A vertical strip you scroll, as webtoons are drawn.
+    #[default]
+    Webtoon,
+}
+
 /// The chapter open in the reader: which page, and the pages decoded so far.
 struct Reading {
     entry: usize,
@@ -138,6 +150,8 @@ struct Reading {
     pixels: HashMap<usize, Pixels>,
     /// Set when the current page failed to decode, so the reader never sits on Loading forever.
     page_error: Option<String>,
+    /// Pages queued for the sequential preload worker.
+    preload: Option<std::sync::mpsc::Sender<(usize, Pixels)>>,
 }
 
 /// Which screen is showing.
@@ -170,6 +184,8 @@ struct State {
     downloads: HashMap<usize, Downloads>,
     /// The chapter open in the reader.
     reading: Option<Reading>,
+    /// How the reader lays pages out; applies to every chapter.
+    mode: ReadMode,
     /// The app handle, for waking the UI from a scrape. `None` in headless tests.
     handle: Option<AppHandle<State>>,
 }
@@ -240,6 +256,7 @@ impl State {
             covers,
             downloads: HashMap::new(),
             reading: None,
+            mode: ReadMode::default(),
             handle,
         }
     }
@@ -319,6 +336,26 @@ impl State {
         };
         let Some(ch) = series.chapters.get(chapter) else { return };
         let Some(cached) = cache::load_chapter(&ch.url) else { return };
+
+        // One sequential worker per reading session: it decodes the pages we ask for, in the order
+        // we ask for them, one at a time. Dropping the sender when the reader closes ends it.
+        let (preload, queue) = std::sync::mpsc::channel::<(usize, Pixels)>();
+        let url = ch.url.clone();
+        let files: Vec<String> = cached.pages.iter().map(|p| p.file.clone()).collect();
+        std::thread::spawn(move || {
+            while let Ok((page, pixels)) = queue.recv() {
+                let Some(file) = files.get(page) else { continue };
+                if pixels.size().0 > 0 {
+                    continue;
+                }
+                if let Some(bytes) = cache::read_page(&url, file) {
+                    if let Ok((w, h, rgba)) = scrape::rgba_from_bytes(&bytes) {
+                        pixels.set(w, h, rgba);
+                    }
+                }
+            }
+        });
+
         self.reading = Some(Reading {
             entry,
             chapter,
@@ -326,21 +363,18 @@ impl State {
             page_count: cached.pages.len(),
             pixels: HashMap::new(),
             page_error: None,
+            preload: Some(preload),
         });
         self.screen = Screen::Reader;
         self.ensure_page();
     }
 
-    /// Decodes the current page from disk on a worker thread, if it isn't decoded yet.
+    /// Decodes the current page (with retries and an error state) and queues the pages ahead.
     fn ensure_page(&mut self) {
-        let Some(handle) = self.handle.clone() else { return };
         let Some((entry, chapter, page)) = self.reading.as_ref().map(|r| (r.entry, r.chapter, r.page))
         else {
             return;
         };
-        if self.reading.as_ref().is_some_and(|r| r.pixels.contains_key(&page)) {
-            return;
-        }
         let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&entry)
         else {
             return;
@@ -348,38 +382,73 @@ impl State {
         let Some(ch) = series.chapters.get(chapter) else { return };
         let Some(cached) = cache::load_chapter(&ch.url) else { return };
         let Some(meta) = cached.pages.get(page) else { return };
-        let url = ch.url.clone();
-        let file = meta.file.clone();
-        let pixels = Pixels::new();
-        if let Some(reading) = self.reading.as_mut() {
-            reading.pixels.insert(page, pixels.clone());
-            reading.page_error = None;
-            // Keep only the neighbourhood: a page is ~15 MB decoded, and a chapter has dozens.
-            reading
-                .pixels
-                .retain(|p, _| p.abs_diff(page) <= 1);
-        }
-        std::thread::spawn(move || {
-            let problem = match cache::read_page(&url, &file) {
-                Some(bytes) => match scrape::rgba_from_bytes(&bytes) {
-                    Ok((w, h, rgba)) => {
-                        pixels.set(w, h, rgba);
-                        None
-                    }
-                    Err(e) => Some(e),
-                },
-                None => Some("the page file is missing from the cache".to_string()),
-            };
-            if let Some(e) = problem {
-                handle.update(move |s: &mut State, _: &mut Tx| {
-                    if let Some(reading) = s.reading.as_mut() {
-                        if (reading.entry, reading.chapter, reading.page) == (entry, chapter, page) {
-                            reading.page_error = Some(e);
-                        }
+
+        let decoded = self
+            .reading
+            .as_ref()
+            .and_then(|r| r.pixels.get(&page))
+            .is_some_and(|p| p.size().0 > 0);
+
+        if !decoded {
+            let url = ch.url.clone();
+            let file = meta.file.clone();
+            let pixels = Pixels::new();
+            if let Some(reading) = self.reading.as_mut() {
+                reading.pixels.insert(page, pixels.clone());
+                reading.page_error = None;
+            }
+            // The current page decodes with error reporting; the rest queue on the preload worker.
+            if let Some(handle) = self.handle.clone() {
+                std::thread::spawn(move || {
+                    let problem = match cache::read_page(&url, &file) {
+                        Some(bytes) => match scrape::rgba_from_bytes(&bytes) {
+                            Ok((w, h, rgba)) => {
+                                pixels.set(w, h, rgba);
+                                None
+                            }
+                            Err(e) => Some(e),
+                        },
+                        None => Some("the page file is missing from the cache".to_string()),
+                    };
+                    if let Some(e) = problem {
+                        handle.update(move |s: &mut State, _: &mut Tx| {
+                            if let Some(reading) = s.reading.as_mut() {
+                                if (reading.entry, reading.chapter, reading.page)
+                                    == (entry, chapter, page)
+                                {
+                                    reading.page_error = Some(e);
+                                }
+                            }
+                        });
                     }
                 });
             }
-        });
+        }
+
+        self.preload();
+    }
+
+    /// Queues up to `AHEAD` pages after the current one, one at a time, and forgets distant ones.
+    fn preload(&mut self) {
+        const AHEAD: usize = 8;
+        let Some(reading) = &mut self.reading else { return };
+        let Some(sender) = reading.preload.clone() else { return };
+        let last = (reading.page + AHEAD).min(reading.page_count.saturating_sub(1));
+        for page in (reading.page + 1)..=last {
+            if reading.pixels.contains_key(&page) {
+                continue;
+            }
+            let pixels = Pixels::new();
+            reading.pixels.insert(page, pixels.clone());
+            if sender.send((page, pixels)).is_err() {
+                break;
+            }
+        }
+        // A decoded page is ~15 MB, so keep the neighbourhood and release the rest.
+        let current = reading.page;
+        reading
+            .pixels
+            .retain(|p, _| *p + 1 >= current && *p <= current + AHEAD);
     }
 
     /// Forgets a failed page decode and tries it again.
@@ -1104,27 +1173,50 @@ fn reading(s: &State, t: &tok::Theme) -> El {
                         .font(type_::BODY)
                         .color(t.text_secondary),
                 ),
+        )
+        .child(
+            el()
+                .padding(2.0)
+                .radius(tok::radius::MD)
+                .fill(t.control_track)
+                .child(
+                    row().gap(2.0)
+                        .child(mode_chip("Manga", ReadMode::Manga, s.mode, t))
+                        .child(mode_chip("Comic", ReadMode::Comic, s.mode, t))
+                        .child(mode_chip("Webtoon", ReadMode::Webtoon, s.mode, t)),
+                ),
         );
 
     let page = match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
         Some(pixels) => {
             let (w, h) = pixels.size();
-            // Webtoon pages are long strips: a readable column, scrolling the rest.
-            const READER_WIDTH: f32 = 560.0;
-            let height = READER_WIDTH * h as f32 / w.max(1) as f32;
-            el()
-                .key(format!("reader-page-{}", reading.page))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(
-                    col().w_full().items_center().child(
-                        el()
-                            .size(READER_WIDTH, height)
-                            .pixels_fit(pixels, SurfaceFit::Fit),
-                    ),
-                )
+            if s.mode == ReadMode::Webtoon {
+                // Webtoon pages are long strips: a readable column, scrolling the rest.
+                const READER_WIDTH: f32 = 560.0;
+                let height = READER_WIDTH * h as f32 / w.max(1) as f32;
+                el()
+                    .key(format!("reader-page-{}", reading.page))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col().w_full().items_center().child(
+                            el()
+                                .size(READER_WIDTH, height)
+                                .pixels_fit(pixels, SurfaceFit::Fit),
+                        ),
+                    )
+            } else {
+                // Paged modes show the whole page, letterboxed inside the reader.
+                el()
+                    .key(format!("reader-page-{}", reading.page))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .center()
+                    .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit))
+            }
         }
         None => match &reading.page_error {
             Some(e) => col()
@@ -1160,15 +1252,25 @@ fn reading(s: &State, t: &tok::Theme) -> El {
         },
     };
 
-    let nav = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(nav_chip("Previous page", t, |s| s.turn_page(-1)))
-        .child(nav_chip("Next page", t, |s| s.turn_page(1)))
-        .child(el().grow(1.0))
-        .child(nav_chip("Previous chapter", t, |s| s.turn_chapter(-1)))
-        .child(nav_chip("Next chapter", t, |s| s.turn_chapter(1)));
+    let nav = {
+        let previous = nav_chip("Previous page", t, |s| s.turn_page(-1));
+        let next = nav_chip("Next page", t, |s| s.turn_page(1));
+        // Manga reads right to left, so its "next" sits on the left.
+        let mut paging = row().gap(8.0);
+        paging = if s.mode == ReadMode::Manga {
+            paging.child(next).child(previous)
+        } else {
+            paging.child(previous).child(next)
+        };
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(paging)
+            .child(el().grow(1.0))
+            .child(nav_chip("Previous chapter", t, |s| s.turn_chapter(-1)))
+            .child(nav_chip("Next chapter", t, |s| s.turn_chapter(1)))
+    };
 
     col()
         .w_full()
@@ -1188,8 +1290,30 @@ fn reading(s: &State, t: &tok::Theme) -> El {
         .child(nav)
 }
 
-fn nav_chip(label: &'static str, t: &tok::Theme, f: fn(&mut State)) -> El {
+/// One segment of the reader's layout picker.
+fn mode_chip(label: &'static str, mode: ReadMode, current: ReadMode, t: &tok::Theme) -> El {
+    let active = mode == current;
     el()
+        .key(format!("mode-{label}"))
+        .role("radio")
+        .label(format!("{label} layout"))
+        .checked(active)
+        .focusable(true)
+        .px(10.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if active { t.card } else { Color::TRANSPARENT })
+        .hover(t.hover)
+        .press_scale(0.97)
+        .on_press(move |s: &mut State| s.mode = mode)
+        .child(
+            text(label)
+                .font(tok::TextStyle::new(11.5, 500.0))
+                .color(if active { t.text } else { t.text_secondary }),
+        )
+}
+
+fn nav_chip(label: &'static str, t: &tok::Theme, f: fn(&mut State)) -> El {    el()
         .key(format!("nav-{label}"))
         .role("button")
         .label(label)
@@ -1674,6 +1798,7 @@ fn scene_reader(s: &mut State) {
                     page_count: cached.pages.len(),
                     pixels,
                     page_error: None,
+                    preload: None,
                 });
                 s.screen = Screen::Reader;
                 return;
@@ -1681,6 +1806,12 @@ fn scene_reader(s: &mut State) {
         }
     }
     scene_entry(s);
+}
+
+/// The reader in manga layout: the whole page, right to left.
+fn scene_reader_manga(s: &mut State) {
+    scene_reader(s);
+    s.mode = ReadMode::Manga;
 }
 
 fn main() {
@@ -1694,11 +1825,36 @@ fn main() {
             ("source", scene_source),
             ("source-unsupported", scene_source_unsupported),
             ("reader", scene_reader),
+            ("reader-manga", scene_reader_manga),
         ],
+        on_key: Some(on_key),
         ..AppSpec::new("Otaku Tracker", (900.0, 720.0), || State::new(None), view)
     });
     let handle = app.handle();
     app.init(move || State::new(Some(handle.clone()))).run();
+}
+
+/// Keyboard in the reader: arrows turn pages (right to left in manga mode), Escape closes it.
+fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if s.screen != Screen::Reader {
+        return false;
+    }
+    match ev.key {
+        Key::Left => {
+            s.turn_page(if s.mode == ReadMode::Manga { 1 } else { -1 });
+            true
+        }
+        Key::Right => {
+            s.turn_page(if s.mode == ReadMode::Manga { -1 } else { 1 });
+            true
+        }
+        Key::Escape => {
+            s.reading = None;
+            s.screen = Screen::Collection;
+            true
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1912,11 +2068,16 @@ mod tests {
         image::DynamicImage::ImageRgba8(image)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        cache::write_page(url, "0000.img", &png);
+        let mut pages = Vec::new();
+        for i in 0..12 {
+            let file = format!("{i:04}.img");
+            cache::write_page(url, &file, &png);
+            pages.push(cache::ChapterPage { file, w: 40, h: 60 });
+        }
         cache::save_chapter(&cache::CachedChapter {
             url: url.to_string(),
             label: "Chapter 232".to_string(),
-            pages: vec![cache::ChapterPage { file: "0000.img".to_string(), w: 40, h: 60 }],
+            pages,
         });
 
         let mut state = State::new(None);
@@ -1934,7 +2095,31 @@ mod tests {
         assert!(rt.find("nav-Next page").is_some());
         assert!(rt.find("nav-Previous chapter").is_some());
         assert!(rt.find("nav-Close").is_some());
-        assert!(rt.state.reading.as_ref().is_some_and(|r| r.page_count == 1));
+        assert!(rt.state.reading.as_ref().is_some_and(|r| r.page_count == 12));
+        // Opening a chapter queues the current page and the next eight, one at a time.
+        assert_eq!(
+            rt.state.reading.as_ref().map(|r| r.pixels.len()),
+            Some(9),
+            "pages 0..=8 are preloaded"
+        );
+
+        // Layout options: manga, comic, webtoon — and the picker remembers the choice.
+        assert_eq!(rt.state.mode, ReadMode::Webtoon);
+        for (chip, mode) in [
+            ("mode-Manga", ReadMode::Manga),
+            ("mode-Comic", ReadMode::Comic),
+            ("mode-Webtoon", ReadMode::Webtoon),
+        ] {
+            press(&mut rt, chip);
+            assert_eq!(rt.state.mode, mode, "{chip} selects {mode:?}");
+        }
+
+        // Turning the page slides the window: the pages ahead stay queued.
+        rt.state.turn_page(4);
+        let reading = rt.state.reading.as_ref().expect("still reading");
+        assert_eq!(reading.page, 4);
+        assert!(reading.pixels.contains_key(&10), "pages ahead are queued");
+        assert!(!reading.pixels.contains_key(&1), "pages behind are released");
         cache::forget_chapter(url);
     }
 }
