@@ -55,8 +55,9 @@ Two tabs, top left, plus the appearance toggle on the right:
 description, where it came from, **Open on site**, and — for a source with a scraper — the whole
 **chapter list**, parsed from the series page.
 
-**Download** takes 1, 5, 10 or all of the newest chapters: every page image is fetched on a worker
-thread, written under the local cache, and the progress line counts chapters and pages. A downloaded
+**Download** takes 1, 5, 10 or all of the newest chapters: page images are fetched four at a time on
+worker threads, written under the local cache, and the progress line counts chapters and pages. One
+batch runs per entry (a second press is ignored while it runs), so progress never restarts mid-batch. A downloaded
 chapter's row becomes **Read**, which opens the reader: one page at a time at its own size, scrolling
 long webtoon strips, with page and chapter navigation. Rows still offer **Open** for the browser, and
 **Refresh** re-reads the site. Favorites, status, progress and lists aren't modelled yet.
@@ -157,7 +158,8 @@ which can be written from that thread and wakes the window itself.
 ```
 
 Series are keyed by site + the entry's title (the JSON carries the real page URL); chapters by their
-page URL. A chapter only counts as downloaded when its manifest is complete and every page file is
+page URL. The reader holds only the pages around the current one in memory (a decoded page is ~15 MB)
+and decodes failures into a visible error with **Try again** instead of a loading state that never ends. A chapter only counts as downloaded when its manifest is complete and every page file is
 there, so an interrupted batch resumes instead of believing itself finished. `Refresh` drops the
 series; the reader reads page files straight off disk and decodes them on a worker.
 

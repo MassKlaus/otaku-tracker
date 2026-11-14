@@ -9,6 +9,11 @@ mod scrape;
 mod sources;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Batch ids for chapter downloads, so a superseded batch's updates are ignored.
+static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 
 use rune::tok::{self, type_};
 use rune::{
@@ -112,6 +117,8 @@ enum ReadState {
 /// A batch download running on a worker thread.
 #[derive(Clone, Debug, Default)]
 struct Downloads {
+    /// Which batch this is, so updates from a superseded batch are dropped.
+    id: u64,
     total_chapters: usize,
     done_chapters: usize,
     total_pages: usize,
@@ -129,6 +136,8 @@ struct Reading {
     page: usize,
     page_count: usize,
     pixels: HashMap<usize, Pixels>,
+    /// Set when the current page failed to decode, so the reader never sits on Loading forever.
+    page_error: Option<String>,
 }
 
 /// Which screen is showing.
@@ -238,6 +247,13 @@ impl State {
     /// Downloads the newest `count` undownloaded chapters (all of them when `None`).
     fn download(&mut self, index: usize, count: Option<usize>) {
         let Some(handle) = self.handle.clone() else { return };
+        // One batch per entry: a second press while pages are still arriving would restart the
+        // counters and leave two threads fighting over the same progress line.
+        if let Some(running) = self.downloads.get(&index) {
+            if !running.finished && running.error.is_none() {
+                return;
+            }
+        }
         let Some(entry) = self.entries.get(index) else { return };
         let domain = entry.source.host;
         let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
@@ -251,65 +267,48 @@ impl State {
             return;
         }
 
+        let id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
         self.downloads.insert(
             index,
-            Downloads { total_chapters: chapters.len(), current: chapters[0].label.clone(), ..Default::default() },
+            Downloads {
+                id,
+                total_chapters: chapters.len(),
+                current: chapters[0].label.clone(),
+                ..Default::default()
+            },
         );
 
         std::thread::spawn(move || {
             let mut done_pages = 0usize;
+            let mut total_pages = 0usize;
             for (i, chapter) in chapters.iter().enumerate() {
-                report(&handle, index, {
+                report(&handle, index, id, {
                     let label = chapter.label.clone();
                     move |d| d.current = label
                 });
 
-                if !cache::has_chapter(&chapter.url) {
-                    let pages = match scrape::chapter_pages(domain, &chapter.url) {
-                        Ok(pages) => pages,
-                        Err(e) => {
-                            report(&handle, index, move |d| d.error = Some(e));
-                            break;
-                        }
-                    };
-                        let page_total = pages.len();
-                    report(&handle, index, move |d| d.total_pages += page_total);
-                    let mut metas = Vec::new();
-                    let mut failed = false;
-                    for (p, url) in pages.iter().enumerate() {
-                        match scrape::image_bytes(url) {
-                            Ok(bytes) => {
-                                let (w, h) = image_dims(&bytes);
-                                let file = format!("{p:04}.img");
-                                cache::write_page(&chapter.url, &file, &bytes);
-                                metas.push(cache::ChapterPage { file, w, h });
-                                done_pages += 1;
-                                if p % 4 == 0 || p + 1 == pages.len() {
-                                    report(&handle, index, move |d| d.done_pages = done_pages);
-                                }
-                            }
-                            Err(e) => {
-                                report(&handle, index, move |d| d.error = Some(e));
-                                failed = true;
-                                break;
-                            }
-                        }
+                match download_chapter(domain, chapter, &|done: usize| {
+                    report(&handle, index, id, move |d| d.done_pages = done_pages + done);
+                }) {
+                    Ok(pages) => {
+                        done_pages += pages.len();
+                        total_pages += pages.len();
+                        report(&handle, index, id, move |d| {
+                            d.done_pages = done_pages;
+                            d.total_pages = total_pages;
+                        });
                     }
-                    if failed || metas.len() != pages.len() {
+                    Err(e) => {
+                        report(&handle, index, id, move |d| d.error = Some(e));
                         break;
                     }
-                    cache::save_chapter(&cache::CachedChapter {
-                        url: chapter.url.clone(),
-                        label: chapter.label.clone(),
-                        pages: metas,
-                    });
                 }
 
                 mark_downloaded(&handle, index, chapter.url.clone());
                 let done = i + 1;
-                report(&handle, index, move |d| d.done_chapters = done);
+                report(&handle, index, id, move |d| d.done_chapters = done);
             }
-            report(&handle, index, |d| d.finished = true);
+            report(&handle, index, id, |d| d.finished = true);
         });
     }
 
@@ -326,6 +325,7 @@ impl State {
             page: 0,
             page_count: cached.pages.len(),
             pixels: HashMap::new(),
+            page_error: None,
         });
         self.screen = Screen::Reader;
         self.ensure_page();
@@ -334,29 +334,61 @@ impl State {
     /// Decodes the current page from disk on a worker thread, if it isn't decoded yet.
     fn ensure_page(&mut self) {
         let Some(handle) = self.handle.clone() else { return };
-        let Some(reading) = &mut self.reading else { return };
-        if reading.pixels.contains_key(&reading.page) {
-            return;
-        }
-        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&reading.entry)
+        let Some((entry, chapter, page)) = self.reading.as_ref().map(|r| (r.entry, r.chapter, r.page))
         else {
             return;
         };
-        let Some(ch) = series.chapters.get(reading.chapter) else { return };
+        if self.reading.as_ref().is_some_and(|r| r.pixels.contains_key(&page)) {
+            return;
+        }
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&entry)
+        else {
+            return;
+        };
+        let Some(ch) = series.chapters.get(chapter) else { return };
         let Some(cached) = cache::load_chapter(&ch.url) else { return };
-        let Some(meta) = cached.pages.get(reading.page) else { return };
+        let Some(meta) = cached.pages.get(page) else { return };
         let url = ch.url.clone();
         let file = meta.file.clone();
         let pixels = Pixels::new();
-        reading.pixels.insert(reading.page, pixels.clone());
+        if let Some(reading) = self.reading.as_mut() {
+            reading.pixels.insert(page, pixels.clone());
+            reading.page_error = None;
+            // Keep only the neighbourhood: a page is ~15 MB decoded, and a chapter has dozens.
+            reading
+                .pixels
+                .retain(|p, _| p.abs_diff(page) <= 1);
+        }
         std::thread::spawn(move || {
-            if let Some(bytes) = cache::read_page(&url, &file) {
-                if let Ok((w, h, rgba)) = scrape::rgba_from_bytes(&bytes) {
-                    pixels.set(w, h, rgba);
-                }
+            let problem = match cache::read_page(&url, &file) {
+                Some(bytes) => match scrape::rgba_from_bytes(&bytes) {
+                    Ok((w, h, rgba)) => {
+                        pixels.set(w, h, rgba);
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+                None => Some("the page file is missing from the cache".to_string()),
+            };
+            if let Some(e) = problem {
+                handle.update(move |s: &mut State, _: &mut Tx| {
+                    if let Some(reading) = s.reading.as_mut() {
+                        if (reading.entry, reading.chapter, reading.page) == (entry, chapter, page) {
+                            reading.page_error = Some(e);
+                        }
+                    }
+                });
             }
-            let _ = &handle;
         });
+    }
+
+    /// Forgets a failed page decode and tries it again.
+    fn retry_page(&mut self) {
+        if let Some(reading) = self.reading.as_mut() {
+            reading.pixels.remove(&reading.page);
+            reading.page_error = None;
+        }
+        self.ensure_page();
     }
 
     /// Turns the page, staying inside the chapter.
@@ -364,6 +396,7 @@ impl State {
         let Some(reading) = &mut self.reading else { return };
         let next = (reading.page as isize + delta).clamp(0, reading.page_count.saturating_sub(1) as isize);
         reading.page = next as usize;
+        reading.page_error = None;
         self.ensure_page();
     }
 
@@ -489,10 +522,15 @@ fn show_cover(pixels: &Pixels, bytes: &[u8]) {
 fn report(
     handle: &AppHandle<State>,
     index: usize,
+    id: u64,
     update: impl FnOnce(&mut Downloads) + Send + 'static,
 ) {
     handle.update(move |s: &mut State, _: &mut Tx| {
-        update(s.downloads.entry(index).or_default());
+        let Some(d) = s.downloads.get_mut(&index) else { return };
+        if d.id != id {
+            return; // a newer batch owns this entry now
+        }
+        update(d);
     });
 }
 
@@ -505,11 +543,74 @@ fn mark_downloaded(handle: &AppHandle<State>, index: usize, url: String) {
     });
 }
 
-fn image_dims(bytes: &[u8]) -> (u32, u32) {
-    match image::load_from_memory(bytes) {
-        Ok(img) => (img.width(), img.height()),
-        Err(_) => (0, 0),
+/// Downloads one chapter: its page list, then the pages four at a time, and writes the manifest.
+/// Chapters already on disk are returned straight from the cache.
+fn download_chapter(
+    domain: &str,
+    chapter: &scrape::Chapter,
+    progress: &(dyn Fn(usize) + Sync),
+) -> Result<Vec<cache::ChapterPage>, String> {
+    if let Some(cached) = cache::load_chapter(&chapter.url) {
+        return Ok(cached.pages);
     }
+    let urls = scrape::chapter_pages(domain, &chapter.url)?;
+    let metas: Mutex<Vec<Option<cache::ChapterPage>>> =
+        Mutex::new((0..urls.len()).map(|_| None).collect());
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let problem: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..4usize.min(urls.len().max(1)) {
+            scope.spawn(|| loop {
+                if problem.lock().unwrap().is_some() {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= urls.len() {
+                    break;
+                }
+                match scrape::image_bytes(&urls[i]) {
+                    Ok(bytes) => {
+                        let (w, h) = image_dims(&bytes);
+                        let file = format!("{i:04}.img");
+                        cache::write_page(&chapter.url, &file, &bytes);
+                        metas.lock().unwrap()[i] = Some(cache::ChapterPage { file, w, h });
+                        progress(done.fetch_add(1, Ordering::Relaxed) + 1);
+                    }
+                    Err(e) => {
+                        *problem.lock().unwrap() = Some(e);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = problem.into_inner().unwrap() {
+        return Err(e);
+    }
+    let pages: Vec<cache::ChapterPage> = metas
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    if pages.len() != urls.len() {
+        return Err("some pages didn't download".to_string());
+    }
+    cache::save_chapter(&cache::CachedChapter {
+        url: chapter.url.clone(),
+        label: chapter.label.clone(),
+        pages: pages.clone(),
+    });
+    Ok(pages)
+}
+
+fn image_dims(bytes: &[u8]) -> (u32, u32) {    // Read the header only: a full decode just to learn the size made downloads crawl.
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .unwrap_or((0, 0))
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {    let dark = s.dark.unwrap_or_else(|| cx.system_dark());
@@ -1008,7 +1109,9 @@ fn reading(s: &State, t: &tok::Theme) -> El {
     let page = match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
         Some(pixels) => {
             let (w, h) = pixels.size();
-            // Webtoon pages are long strips: draw them at their own pixel size and scroll.
+            // Webtoon pages are long strips: a readable column, scrolling the rest.
+            const READER_WIDTH: f32 = 560.0;
+            let height = READER_WIDTH * h as f32 / w.max(1) as f32;
             el()
                 .key(format!("reader-page-{}", reading.page))
                 .w_full()
@@ -1018,16 +1121,43 @@ fn reading(s: &State, t: &tok::Theme) -> El {
                 .child(
                     col().w_full().items_center().child(
                         el()
-                            .size(w as f32, h as f32)
+                            .size(READER_WIDTH, height)
                             .pixels_fit(pixels, SurfaceFit::Fit),
                     ),
                 )
         }
-        None => el()
-            .w_full()
-            .grow(1.0)
-            .center()
-            .child(text("Loading page…").font(type_::BODY).color(t.text_secondary)),
+        None => match &reading.page_error {
+            Some(e) => col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(10.0)
+                .child(
+                    text(format!("Couldn't decode this page: {e}"))
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    el()
+                        .key("retry-page")
+                        .role("button")
+                        .label("Try the page again")
+                        .focusable(true)
+                        .px(12.0)
+                        .py(7.0)
+                        .radius(tok::radius::SM)
+                        .fill(t.control_track)
+                        .hover(t.hover)
+                        .press_scale(0.97)
+                        .on_press(|s: &mut State| s.retry_page())
+                        .child(text("Try again").font(type_::LABEL).color(t.text)),
+                ),
+            None => el()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(text("Loading page…").font(type_::BODY).color(t.text_secondary)),
+        },
     };
 
     let nav = row()
@@ -1543,6 +1673,7 @@ fn scene_reader(s: &mut State) {
                     page: 0,
                     page_count: cached.pages.len(),
                     pixels,
+                    page_error: None,
                 });
                 s.screen = Screen::Reader;
                 return;
@@ -1724,7 +1855,7 @@ mod tests {
         assert_eq!(again.chapters, series.chapters);
     }
 
-    /// Live: pulls the newest chapter's first pages into the local cache and reads one back.
+    /// Live: downloads the newest chapter through the same path the app uses, then reads it back.
     #[test]
     #[ignore]
     fn downloads_a_chapter_locally() {
@@ -1732,36 +1863,48 @@ mod tests {
         let series = read_series("demonicscans.org", title, &Pixels::new()).expect("series reads");
         let chapter = series.chapters[0].clone();
 
-        if !cache::has_chapter(&chapter.url) {
-            let urls = scrape::chapter_pages("demonicscans.org", &chapter.url).expect("pages list");
-            assert!(urls.len() > 5, "got {} pages", urls.len());
-            let mut metas = Vec::new();
-            for (i, url) in urls.iter().take(5).enumerate() {
-                let bytes = scrape::image_bytes(url).expect("page downloads");
-                let (w, h) = image_dims(&bytes);
-                assert!(w > 100 && h > 100, "page {i} decoded {w}x{h}");
-                let file = format!("{i:04}.img");
-                cache::write_page(&chapter.url, &file, &bytes);
-                metas.push(cache::ChapterPage { file, w, h });
-            }
-            cache::save_chapter(&cache::CachedChapter {
-                url: chapter.url.clone(),
-                label: chapter.label.clone(),
-                pages: metas,
-            });
-        }
+        cache::forget_chapter(&chapter.url);
+        let started = std::time::Instant::now();
+        let pages = download_chapter("demonicscans.org", &chapter, &|_| {}).expect("downloads");
+        eprintln!(
+            "downloaded {} pages in {:.1} s",
+            pages.len(),
+            started.elapsed().as_secs_f64()
+        );
+        assert!(pages.len() > 20, "got {} pages", pages.len());
+        assert!(pages.iter().all(|p| p.w > 100 && p.h > 100));
 
         let cached = cache::load_chapter(&chapter.url).expect("the chapter is on disk");
-        assert!(!cached.pages.is_empty());
+        assert_eq!(cached.pages.len(), pages.len());
         let bytes = cache::read_page(&chapter.url, &cached.pages[0].file).expect("page on disk");
         let (w, h, rgba) = scrape::rgba_from_bytes(&bytes).expect("page decodes");
         assert_eq!(rgba.len(), (w * h * 4) as usize);
     }
 
+    /// Live measurement of what one real page costs to decode and draw.
+    #[test]
+    #[ignore]
+    fn measure_page_decode() {
+        let title = "The Survival Story of the Sword King in Another World";
+        let series = read_series("demonicscans.org", title, &Pixels::new()).expect("series reads");
+        let chapter = &series.chapters[0];
+        let cached = cache::load_chapter(&chapter.url).expect("chapter cached");
+        for (i, page) in cached.pages.iter().take(5).enumerate() {
+            let bytes = cache::read_page(&chapter.url, &page.file).expect("page");
+            let start = std::time::Instant::now();
+            let (w, h, rgba) = scrape::rgba_from_bytes(&bytes).expect("decode");
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "page {i}: {} KB, {w}x{h}, decode {ms:.1} ms, rgba {} MB",
+                bytes.len() / 1024,
+                rgba.len() / (1024 * 1024)
+            );
+        }
+    }
+
     /// The reader lays out a downloaded chapter without touching the network.
     #[test]
-    fn the_reader_shows_a_downloaded_chapter() {
-        let url = "https://test.invalid/chaptered.php?manga=1&chapter=232";
+    fn the_reader_shows_a_downloaded_chapter() {        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=232";
         cache::forget_chapter(url);
 
         let image = image::RgbaImage::from_pixel(40, 60, image::Rgba([20, 40, 80, 255]));
