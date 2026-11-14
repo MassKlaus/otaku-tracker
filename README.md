@@ -60,7 +60,10 @@ worker threads, written under the local cache, and the progress line counts chap
 batch runs per entry (a second press is ignored while it runs), so progress never restarts mid-batch. A downloaded
 chapter's row becomes **Read**, which opens the reader, with three layouts picked in the reader:
 **Manga** (one whole page, right to left), **Comic** (one whole page, left to right) and **Webtoon**
-(a vertical strip, the default). Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
+(the default): every page of the chapter in one continuous vertical scroll. Each page is a box of its
+real proportions with a Page N - loading... placeholder, so the scroll length is right before
+anything decodes and you can see what is still coming; scrolling queues the pages as they come into
+view, and they decode one at a time. Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
 closes the reader. Pages after the current one are preloaded one at a time (the current page plus
 eight ahead), so turning is instant without holding a whole chapter in memory. Rows still offer
 **Open** for the browser, and **Refresh** re-reads the site. Favorites, status, progress and lists

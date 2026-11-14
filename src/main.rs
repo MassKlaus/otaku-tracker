@@ -147,7 +147,14 @@ struct Reading {
     chapter: usize,
     page: usize,
     page_count: usize,
+    /// Every page's pixel size, straight from the chapter manifest, so boxes can be laid out
+    /// before any image is decoded.
+    sizes: Vec<(u32, u32)>,
+    /// One `Pixels` per page, made up front: an element keeps its reference, so a page appears
+    /// the moment the worker fills it, without rebuilding the view.
     pixels: HashMap<usize, Pixels>,
+    /// Pages already handed to the sequential worker.
+    queued: HashSet<usize>,
     /// Set when the current page failed to decode, so the reader never sits on Loading forever.
     page_error: Option<String>,
     /// Pages queued for the sequential preload worker.
@@ -342,26 +349,39 @@ impl State {
         let (preload, queue) = std::sync::mpsc::channel::<(usize, Pixels)>();
         let url = ch.url.clone();
         let files: Vec<String> = cached.pages.iter().map(|p| p.file.clone()).collect();
+        let worker = self.handle.clone();
         std::thread::spawn(move || {
             while let Ok((page, pixels)) = queue.recv() {
                 let Some(file) = files.get(page) else { continue };
-                if pixels.size().0 > 0 {
-                    continue;
-                }
-                if let Some(bytes) = cache::read_page(&url, file) {
-                    if let Ok((w, h, rgba)) = scrape::rgba_from_bytes(&bytes) {
-                        pixels.set(w, h, rgba);
-                    }
+                let problem = match cache::read_page(&url, file) {
+                    Some(bytes) => match scrape::rgba_from_bytes(&bytes) {
+                        Ok((w, h, rgba)) => {
+                            pixels.set(w, h, rgba);
+                            None
+                        }
+                        Err(e) => Some(e),
+                    },
+                    None => Some("the page file is missing from the cache".to_string()),
+                };
+                if let Some(handle) = &worker {
+                    handle.update(move |s: &mut State, _: &mut Tx| match problem {
+                        Some(error) => s.page_failed(page, error),
+                        None => s.page_ready(page),
+                    });
                 }
             }
         });
 
+        let sizes = cached.pages.iter().map(|p| (p.w, p.h)).collect();
+        let pixels = (0..cached.pages.len()).map(|i| (i, Pixels::new())).collect();
         self.reading = Some(Reading {
             entry,
             chapter,
             page: 0,
             page_count: cached.pages.len(),
-            pixels: HashMap::new(),
+            sizes,
+            pixels,
+            queued: HashSet::new(),
             page_error: None,
             preload: Some(preload),
         });
@@ -369,86 +389,75 @@ impl State {
         self.ensure_page();
     }
 
-    /// Decodes the current page (with retries and an error state) and queues the pages ahead.
-    fn ensure_page(&mut self) {
-        let Some((entry, chapter, page)) = self.reading.as_ref().map(|r| (r.entry, r.chapter, r.page))
-        else {
+    /// Queues one page for the worker unless it's already decoded or queued.
+    fn want_page(&mut self, page: usize) {
+        let Some(reading) = &mut self.reading else { return };
+        if page >= reading.page_count || reading.queued.contains(&page) {
             return;
-        };
-        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&entry)
-        else {
+        }
+        let Some(pixels) = reading.pixels.get(&page).cloned() else { return };
+        if pixels.size().0 > 0 {
             return;
-        };
-        let Some(ch) = series.chapters.get(chapter) else { return };
-        let Some(cached) = cache::load_chapter(&ch.url) else { return };
-        let Some(meta) = cached.pages.get(page) else { return };
+        }
+        reading.queued.insert(page);
+        if let Some(sender) = &reading.preload {
+            if sender.send((page, pixels)).is_err() {
+                reading.queued.remove(&page);
+            }
+        }
+    }
 
+    /// Queues the current page and the pages just behind and ahead of it.
+    fn preload(&mut self) {
+        const AHEAD: usize = 8;
+        let Some(reading) = &self.reading else { return };
+        let current = reading.page;
+        let last = (current + AHEAD).min(reading.page_count.saturating_sub(1));
+        for page in current.saturating_sub(1)..=last {
+            self.want_page(page);
+        }
+    }
+
+    /// A page finished decoding: release pages far behind so memory stays bounded.
+    fn page_ready(&mut self, page: usize) {
+        let Some(reading) = &mut self.reading else { return };
+        reading.queued.remove(&page);
+        if page < 10 {
+            return;
+        }
+        let limit = page - 10;
+        for (index, pixels) in reading.pixels.iter_mut() {
+            if *index < limit {
+                // Blank until it's scrolled back to, which queues it again.
+                *pixels = Pixels::new();
+            }
+        }
+    }
+
+    /// A page failed to decode; the reader says so instead of spinning on a placeholder.
+    fn page_failed(&mut self, page: usize, error: String) {
+        let Some(reading) = &mut self.reading else { return };
+        reading.queued.remove(&page);
+        if reading.page == page {
+            reading.page_error = Some(error);
+        }
+    }
+
+    /// Makes sure the current page is queued and the pages around it are on their way.
+    fn ensure_page(&mut self) {
+        let Some(page) = self.reading.as_ref().map(|r| r.page) else { return };
         let decoded = self
             .reading
             .as_ref()
             .and_then(|r| r.pixels.get(&page))
             .is_some_and(|p| p.size().0 > 0);
-
         if !decoded {
-            let url = ch.url.clone();
-            let file = meta.file.clone();
-            let pixels = Pixels::new();
             if let Some(reading) = self.reading.as_mut() {
-                reading.pixels.insert(page, pixels.clone());
                 reading.page_error = None;
             }
-            // The current page decodes with error reporting; the rest queue on the preload worker.
-            if let Some(handle) = self.handle.clone() {
-                std::thread::spawn(move || {
-                    let problem = match cache::read_page(&url, &file) {
-                        Some(bytes) => match scrape::rgba_from_bytes(&bytes) {
-                            Ok((w, h, rgba)) => {
-                                pixels.set(w, h, rgba);
-                                None
-                            }
-                            Err(e) => Some(e),
-                        },
-                        None => Some("the page file is missing from the cache".to_string()),
-                    };
-                    if let Some(e) = problem {
-                        handle.update(move |s: &mut State, _: &mut Tx| {
-                            if let Some(reading) = s.reading.as_mut() {
-                                if (reading.entry, reading.chapter, reading.page)
-                                    == (entry, chapter, page)
-                                {
-                                    reading.page_error = Some(e);
-                                }
-                            }
-                        });
-                    }
-                });
-            }
+            self.want_page(page);
         }
-
         self.preload();
-    }
-
-    /// Queues up to `AHEAD` pages after the current one, one at a time, and forgets distant ones.
-    fn preload(&mut self) {
-        const AHEAD: usize = 8;
-        let Some(reading) = &mut self.reading else { return };
-        let Some(sender) = reading.preload.clone() else { return };
-        let last = (reading.page + AHEAD).min(reading.page_count.saturating_sub(1));
-        for page in (reading.page + 1)..=last {
-            if reading.pixels.contains_key(&page) {
-                continue;
-            }
-            let pixels = Pixels::new();
-            reading.pixels.insert(page, pixels.clone());
-            if sender.send((page, pixels)).is_err() {
-                break;
-            }
-        }
-        // A decoded page is ~15 MB, so keep the neighbourhood and release the rest.
-        let current = reading.page;
-        reading
-            .pixels
-            .retain(|p, _| *p + 1 >= current && *p <= current + AHEAD);
     }
 
     /// Forgets a failed page decode and tries it again.
@@ -1135,6 +1144,59 @@ fn chapter_row(
 }
 
 
+/// Webtoon layout: every page of the chapter, stacked, scrolling continuously. Each page is a box
+/// of its real proportions holding a placeholder until its image is decoded, so the scroll length
+/// is right before anything loads and you can see what's still coming.
+fn webtoon_strip(reading: &Reading, t: &tok::Theme) -> El {
+    const WIDTH: f32 = 560.0;
+    let pages = (0..reading.page_count).map(|i| {
+        let (w, h) = reading.sizes.get(i).copied().unwrap_or((800, 1200));
+        let (w, h) = if w == 0 || h == 0 { (800, 1200) } else { (w, h) };
+        let height = WIDTH * h as f32 / w as f32;
+        let placeholder = col()
+            .size(WIDTH, height)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .items_center()
+            .padding(20.0)
+            .gap(6.0)
+            .child(
+                text(format!("Page {}", i + 1))
+                    .font(tok::TextStyle::new(13.0, 600.0))
+                    .color(t.text_secondary),
+            )
+            .child(
+                text("loading…")
+                    .font(tok::TextStyle::new(11.5, 400.0))
+                    .color(t.text_secondary),
+            );
+
+        let mut cell = el().key(format!("wt-page-{i}")).size(WIDTH, height).child(placeholder);
+        if let Some(pixels) = reading.pixels.get(&i) {
+            // Drawn over the placeholder; empty pixels draw nothing, so the placeholder shows.
+            cell = cell.child(
+                el()
+                    .absolute(0.0, 0.0)
+                    .size(WIDTH, height)
+                    .pixels_fit(pixels, SurfaceFit::Fit),
+            );
+        }
+        cell.on_drawn_layout_tx(move |s: &mut State, _rect: [f32; 4], tx: &mut Tx| {
+            // Scrolling brings pages into view; ask for the ones being drawn.
+            s.want_page(i);
+            tx.live_only();
+        })
+    });
+
+    el()
+        .key(format!("reader-strip-{}", reading.chapter))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(col().w_full().items_center().gap(2.0).children(pages))
+}
+
 /// The reader: one page at a time, decoded from the local cache.
 fn reading(s: &State, t: &tok::Theme) -> El {
     let Some(reading) = &s.reading else { return el() };
@@ -1147,7 +1209,11 @@ fn reading(s: &State, t: &tok::Theme) -> El {
         .and_then(|x| x.chapters.get(reading.chapter))
         .map(|c| c.label.as_str())
         .unwrap_or("Chapter");
-    let page_label = format!("page {} / {}", reading.page + 1, reading.page_count);
+    let page_label = if s.mode == ReadMode::Webtoon {
+        format!("{} pages", reading.page_count)
+    } else {
+        format!("page {} / {}", reading.page + 1, reading.page_count)
+    };
 
     let header = row()
         .w_full()
@@ -1187,27 +1253,11 @@ fn reading(s: &State, t: &tok::Theme) -> El {
                 ),
         );
 
-    let page = match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
-        Some(pixels) => {
-            let (w, h) = pixels.size();
-            if s.mode == ReadMode::Webtoon {
-                // Webtoon pages are long strips: a readable column, scrolling the rest.
-                const READER_WIDTH: f32 = 560.0;
-                let height = READER_WIDTH * h as f32 / w.max(1) as f32;
-                el()
-                    .key(format!("reader-page-{}", reading.page))
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec { stick_bottom: false })
-                    .child(
-                        col().w_full().items_center().child(
-                            el()
-                                .size(READER_WIDTH, height)
-                                .pixels_fit(pixels, SurfaceFit::Fit),
-                        ),
-                    )
-            } else {
+    let page = if s.mode == ReadMode::Webtoon {
+        webtoon_strip(reading, t)
+    } else {
+        match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
+            Some(pixels) => {
                 // Paged modes show the whole page, letterboxed inside the reader.
                 el()
                     .key(format!("reader-page-{}", reading.page))
@@ -1217,51 +1267,53 @@ fn reading(s: &State, t: &tok::Theme) -> El {
                     .center()
                     .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit))
             }
+            None => match &reading.page_error {
+                Some(e) => col()
+                    .w_full()
+                    .grow(1.0)
+                    .center()
+                    .gap(10.0)
+                    .child(
+                        text(format!("Couldn't decode this page: {e}"))
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
+                    )
+                    .child(
+                        el()
+                            .key("retry-page")
+                            .role("button")
+                            .label("Try the page again")
+                            .focusable(true)
+                            .px(12.0)
+                            .py(7.0)
+                            .radius(tok::radius::SM)
+                            .fill(t.control_track)
+                            .hover(t.hover)
+                            .press_scale(0.97)
+                            .on_press(|s: &mut State| s.retry_page())
+                            .child(text("Try again").font(type_::LABEL).color(t.text)),
+                    ),
+                None => el()
+                    .w_full()
+                    .grow(1.0)
+                    .center()
+                    .child(text("Loading page…").font(type_::BODY).color(t.text_secondary)),
+            },
         }
-        None => match &reading.page_error {
-            Some(e) => col()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(10.0)
-                .child(
-                    text(format!("Couldn't decode this page: {e}"))
-                        .font(type_::BODY)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    el()
-                        .key("retry-page")
-                        .role("button")
-                        .label("Try the page again")
-                        .focusable(true)
-                        .px(12.0)
-                        .py(7.0)
-                        .radius(tok::radius::SM)
-                        .fill(t.control_track)
-                        .hover(t.hover)
-                        .press_scale(0.97)
-                        .on_press(|s: &mut State| s.retry_page())
-                        .child(text("Try again").font(type_::LABEL).color(t.text)),
-                ),
-            None => el()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .child(text("Loading page…").font(type_::BODY).color(t.text_secondary)),
-        },
     };
 
     let nav = {
-        let previous = nav_chip("Previous page", t, |s| s.turn_page(-1));
-        let next = nav_chip("Next page", t, |s| s.turn_page(1));
-        // Manga reads right to left, so its "next" sits on the left.
         let mut paging = row().gap(8.0);
-        paging = if s.mode == ReadMode::Manga {
-            paging.child(next).child(previous)
-        } else {
-            paging.child(previous).child(next)
-        };
+        if s.mode != ReadMode::Webtoon {
+            let previous = nav_chip("Previous page", t, |s| s.turn_page(-1));
+            let next = nav_chip("Next page", t, |s| s.turn_page(1));
+            // Manga reads right to left, so its "next" sits on the left.
+            paging = if s.mode == ReadMode::Manga {
+                paging.child(next).child(previous)
+            } else {
+                paging.child(previous).child(next)
+            };
+        }
         row()
             .w_full()
             .items_center()
@@ -1796,7 +1848,9 @@ fn scene_reader(s: &mut State) {
                     chapter: 0,
                     page: 0,
                     page_count: cached.pages.len(),
+                    sizes: cached.pages.iter().map(|p| (p.w, p.h)).collect(),
                     pixels,
+                    queued: HashSet::new(),
                     page_error: None,
                     preload: None,
                 });
@@ -1814,6 +1868,16 @@ fn scene_reader_manga(s: &mut State) {
     s.mode = ReadMode::Manga;
 }
 
+/// The webtoon strip before anything is decoded: placeholders with the pages' real heights.
+fn scene_reader_loading(s: &mut State) {
+    scene_reader(s);
+    if let Some(reading) = s.reading.as_mut() {
+        for pixels in reading.pixels.values_mut() {
+            *pixels = Pixels::new();
+        }
+    }
+}
+
 fn main() {
     let app = rune::App::new(AppSpec::<State> {
         scenes: &[
@@ -1826,6 +1890,7 @@ fn main() {
             ("source-unsupported", scene_source_unsupported),
             ("reader", scene_reader),
             ("reader-manga", scene_reader_manga),
+            ("reader-loading", scene_reader_loading),
         ],
         on_key: Some(on_key),
         ..AppSpec::new("Otaku Tracker", (900.0, 720.0), || State::new(None), view)
@@ -2092,16 +2157,16 @@ mod tests {
             Env { system_dark: true, scale: 2.0 },
         );
         rt.frame(0.0);
-        assert!(rt.find("nav-Next page").is_some());
         assert!(rt.find("nav-Previous chapter").is_some());
         assert!(rt.find("nav-Close").is_some());
-        assert!(rt.state.reading.as_ref().is_some_and(|r| r.page_count == 12));
-        // Opening a chapter queues the current page and the next eight, one at a time.
-        assert_eq!(
-            rt.state.reading.as_ref().map(|r| r.pixels.len()),
-            Some(9),
-            "pages 0..=8 are preloaded"
-        );
+        assert!(rt.find("nav-Next page").is_none(), "webtoon scrolls instead of paging");
+        assert!(rt.find("wt-page-0").is_some());
+        assert!(rt.find("wt-page-11").is_some(), "every page gets a box to scroll through");
+
+        let reading = rt.state.reading.as_ref().expect("reading");
+        assert_eq!(reading.page_count, 12);
+        assert_eq!(reading.pixels.len(), 12, "one Pixels per page, filled on demand");
+        assert_eq!(reading.queued.len(), 9, "pages 0..=8 are queued");
 
         // Layout options: manga, comic, webtoon — and the picker remembers the choice.
         assert_eq!(rt.state.mode, ReadMode::Webtoon);
@@ -2112,14 +2177,18 @@ mod tests {
         ] {
             press(&mut rt, chip);
             assert_eq!(rt.state.mode, mode, "{chip} selects {mode:?}");
+            assert_eq!(
+                rt.find("nav-Next page").is_some(),
+                mode != ReadMode::Webtoon,
+                "{mode:?} pages or scrolls"
+            );
         }
 
-        // Turning the page slides the window: the pages ahead stay queued.
+        // Turning a page slides the queue window.
         rt.state.turn_page(4);
         let reading = rt.state.reading.as_ref().expect("still reading");
         assert_eq!(reading.page, 4);
-        assert!(reading.pixels.contains_key(&10), "pages ahead are queued");
-        assert!(!reading.pixels.contains_key(&1), "pages behind are released");
+        assert!(reading.queued.contains(&10), "pages ahead are queued");
         cache::forget_chapter(url);
     }
 }
