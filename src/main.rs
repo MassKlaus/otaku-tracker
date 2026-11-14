@@ -130,7 +130,7 @@ struct Downloads {
 }
 
 /// How the reader lays a chapter out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ReadMode {
     /// One page at a time, turning right to left.
     Manga,
@@ -164,8 +164,12 @@ struct Reading {
 /// Which screen is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
-    Collection,
+    /// Continue reading: what has progress.
+    Recent,
+    Library,
     Explore,
+    Downloads,
+    Settings,
     Entry(usize),
     /// A site's page, by catalog host.
     Source(&'static str),
@@ -173,14 +177,66 @@ enum Screen {
     Reader,
 }
 
+/// System / pinned dark / pinned light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Appearance {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+/// The app's defaults, stored in the cache folder.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Settings {
+    appearance: Appearance,
+    /// The layout every chapter opens in.
+    mode: ReadMode,
+    /// How many chapters a plain "Download" takes; 0 means all.
+    download_count: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::System,
+            mode: ReadMode::Webtoon,
+            download_count: 5,
+        }
+    }
+}
+
+/// Where a series was left off, stored per title.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Progress {
+    title: String,
+    host: String,
+    chapter: usize,
+    label: String,
+    page: usize,
+    page_count: usize,
+    /// Milliseconds since the epoch, for ordering.
+    updated: u64,
+}
+
+/// Explore's two display forms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ExploreView {
+    #[default]
+    List,
+    Grid,
+}
+
 struct State {
     entries: Vec<Entry>,
     selected: usize,
-    /// `None` follows the system appearance; `Some(dark)` pins the app to one.
-    dark: Option<bool>,
+    /// The app's saved defaults.
+    settings: Settings,
     screen: Screen,
     /// The explore screen's search field.
     query: TextEdit,
+    /// Explore as a list of rows or a grid of icon tiles.
+    explore_view: ExploreView,
     /// Scraped pages, by host. `Loading` means a worker thread is on it.
     feeds: HashMap<String, Feed>,
     /// Series opened for reading, by entry index.
@@ -191,8 +247,10 @@ struct State {
     downloads: HashMap<usize, Downloads>,
     /// The chapter open in the reader.
     reading: Option<Reading>,
-    /// How the reader lays pages out; applies to every chapter.
-    mode: ReadMode,
+    /// Reading progress, newest first.
+    progress: Vec<Progress>,
+    /// Downloaded chapters, refreshed when the downloads screen opens.
+    downloaded: Vec<cache::CachedChapter>,
     /// The app handle, for waking the UI from a scrape. `None` in headless tests.
     handle: Option<AppHandle<State>>,
 }
@@ -252,19 +310,66 @@ impl State {
             }
         }
 
+        let settings: Settings = cache::load_json("settings", "app").unwrap_or_default();
+        let mut progress: Vec<Progress> = cache::load_all("progress");
+        progress.sort_by(|a, b| b.updated.cmp(&a.updated));
+        let downloaded = cache::downloaded_chapters();
+
         Self {
             entries,
             selected: 0,
-            dark: None,
-            screen: Screen::Collection,
+            settings,
+            screen: Screen::Recent,
             query: TextEdit::new(""),
+            explore_view: ExploreView::default(),
             feeds: HashMap::new(),
             readers: HashMap::new(),
             covers,
             downloads: HashMap::new(),
             reading: None,
-            mode: ReadMode::default(),
+            progress,
+            downloaded,
             handle,
+        }
+    }
+
+    /// Stores the defaults and writes them to the cache folder.
+    fn save_settings(&self) {
+        cache::save_json("settings", "app", &self.settings);
+    }
+
+    /// Records where a series was left off, newest first, and writes it to disk.
+    fn record_progress(&mut self) {
+        // Headless runs (tests, snapshots) leave the user's progress file alone.
+        if self.handle.is_none() {
+            return;
+        }
+        let Some(reading) = &self.reading else { return };
+        let Some(entry) = self.entries.get(reading.entry) else { return };
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&reading.entry)
+        else {
+            return;
+        };
+        let Some(chapter) = series.chapters.get(reading.chapter) else { return };
+        let updated = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let record = Progress {
+            title: entry.title.to_string(),
+            host: entry.source.host.to_string(),
+            chapter: reading.chapter,
+            label: chapter.label.clone(),
+            page: reading.page,
+            page_count: reading.page_count,
+            updated,
+        };
+        self.progress.retain(|p| p.title != record.title || p.host != record.host);
+        self.progress.insert(0, record);
+        self.progress.truncate(50);
+        let _ = &self.progress;
+        if let Some(record) = self.progress.first() {
+            cache::save_json("progress", &record.title, record);
         }
     }
 
@@ -280,6 +385,7 @@ impl State {
         }
         let Some(entry) = self.entries.get(index) else { return };
         let domain = entry.source.host;
+        let title = entry.title.to_string();
         let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
             return;
         };
@@ -311,7 +417,7 @@ impl State {
                     move |d| d.current = label
                 });
 
-                match download_chapter(domain, chapter, &|done: usize| {
+                match download_chapter(domain, &title, chapter, &|done: usize| {
                     report(&handle, index, id, move |d| d.done_pages = done_pages + done);
                 }) {
                     Ok(pages) => {
@@ -387,6 +493,7 @@ impl State {
         });
         self.screen = Screen::Reader;
         self.ensure_page();
+        self.record_progress();
     }
 
     /// Queues one page for the worker unless it's already decoded or queued.
@@ -476,6 +583,7 @@ impl State {
         reading.page = next as usize;
         reading.page_error = None;
         self.ensure_page();
+        self.record_progress();
     }
 
     /// Switches to the next or previous downloaded chapter.
@@ -532,6 +640,73 @@ impl State {
         }
         self.readers.remove(&index);
         self.open_entry(index);
+    }
+
+    /// Builds a reader for an entry from the cached series, without touching the network.
+    fn ensure_reader(&mut self, index: usize) {
+        if self.readers.contains_key(&index) {
+            return;
+        }
+        let Some(entry) = self.entries.get(index) else { return };
+        let Some(series) = cache::load_series(entry.source.host, entry.title) else { return };
+        let downloaded = series
+            .chapters
+            .iter()
+            .filter(|c| cache::has_chapter(&c.url))
+            .map(|c| c.url.clone())
+            .collect();
+        let cover = self.covers.get(&index).cloned().unwrap_or_default();
+        self.readers.insert(
+            index,
+            Reader { cover, state: ReadState::Ready(Box::new(series)), downloaded },
+        );
+    }
+
+    /// Continues a series where it was left off.
+    fn open_progress(&mut self, index: usize) {
+        let Some(entry) = self.entries.get(index) else { return };
+        let Some(record) = self
+            .progress
+            .iter()
+            .find(|p| p.title == entry.title && p.host == entry.source.host)
+            .cloned()
+        else {
+            self.screen = Screen::Entry(index);
+            return;
+        };
+        self.ensure_reader(index);
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
+            self.screen = Screen::Entry(index);
+            return;
+        };
+        let Some(chapter) = series.chapters.get(record.chapter) else { return };
+        if !cache::has_chapter(&chapter.url) {
+            // Not downloaded here: open the entry so the chapter can be fetched.
+            self.screen = Screen::Entry(index);
+            self.open_entry(index);
+            return;
+        }
+        self.open_chapter(index, record.chapter);
+        if let Some(reading) = self.reading.as_mut() {
+            reading.page = record.page.min(reading.page_count.saturating_sub(1));
+        }
+        self.ensure_page();
+        self.record_progress();
+    }
+
+    /// Opens a downloaded chapter from the downloads screen.
+    fn open_download(&mut self, url: &str) {
+        let index = self.entries.iter().position(|e| {
+            cache::load_series(e.source.host, e.title)
+                .is_some_and(|s| s.chapters.iter().any(|c| c.url == url))
+        });
+        let Some(index) = index else { return };
+        self.ensure_reader(index);
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
+            return;
+        };
+        let Some(chapter) = series.chapters.iter().position(|c| c.url == url) else { return };
+        self.open_chapter(index, chapter);
     }
 
     /// Starts a scrape for `domain` unless one is cached or already running.
@@ -618,6 +793,7 @@ fn mark_downloaded(handle: &AppHandle<State>, index: usize, url: String) {
         if let Some(reader) = s.readers.get_mut(&index) {
             reader.downloaded.insert(url);
         }
+        s.downloaded = cache::downloaded_chapters();
     });
 }
 
@@ -625,6 +801,7 @@ fn mark_downloaded(handle: &AppHandle<State>, index: usize, url: String) {
 /// Chapters already on disk are returned straight from the cache.
 fn download_chapter(
     domain: &str,
+    series: &str,
     chapter: &scrape::Chapter,
     progress: &(dyn Fn(usize) + Sync),
 ) -> Result<Vec<cache::ChapterPage>, String> {
@@ -678,6 +855,7 @@ fn download_chapter(
     cache::save_chapter(&cache::CachedChapter {
         url: chapter.url.clone(),
         label: chapter.label.clone(),
+        series: series.to_string(),
         pages: pages.clone(),
     });
     Ok(pages)
@@ -691,12 +869,20 @@ fn image_dims(bytes: &[u8]) -> (u32, u32) {    // Read the header only: a full d
         .unwrap_or((0, 0))
 }
 
-fn view(s: &State, cx: &mut Cx<State>) -> El {    let dark = s.dark.unwrap_or_else(|| cx.system_dark());
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let dark = match s.settings.appearance {
+        Appearance::System => cx.system_dark(),
+        Appearance::Dark => true,
+        Appearance::Light => false,
+    };
     let t = tok::theme(dark);
 
     let body = match s.screen {
-        Screen::Collection => collection(s, dark, &t),
+        Screen::Recent => recent(s, dark, &t),
+        Screen::Library => library(s, dark, &t),
         Screen::Explore => explore(s, &t),
+        Screen::Downloads => downloads(s, &t),
+        Screen::Settings => settings(s, &t),
         Screen::Entry(i) => entry(s, i, dark, &t),
         Screen::Source(d) => source(s, d, &t),
         Screen::Reader => reading(s, &t),
@@ -708,12 +894,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {    let dark = s.dark.unwrap_or_el
         .padding(20.0)
         .gap(14.0)
         .fill(t.bg)
-        .child(top_bar(s, dark, &t))
+        .child(top_bar(s, &t))
         .child(tab_bar(s, &t))
         .child(body)
 }
 
-fn top_bar(s: &State, dark: bool, t: &tok::Theme) -> El {
+fn top_bar(s: &State, t: &tok::Theme) -> El {
     row()
         .w_full()
         .items_end()
@@ -727,69 +913,214 @@ fn top_bar(s: &State, dark: bool, t: &tok::Theme) -> El {
                 )
                 .child(text(subtitle(s)).font(type_::BODY).color(t.text_secondary)),
         )
-        .child(appearance_toggle(dark, t))
+        .child(
+            row().gap(8.0).items_center()
+                .child(small_chip(
+                    "Settings",
+                    "to-settings",
+                    matches!(s.screen, Screen::Settings),
+                    t,
+                    |s: &mut State| s.screen = Screen::Settings,
+                ))
+                .child(appearance_toggle(s.settings.appearance, t)),
+        )
 }
 
 fn subtitle(s: &State) -> String {
     match s.screen {
-        Screen::Collection => format!(
+        Screen::Recent => format!(
+            "{} in progress · {} in the library",
+            s.progress.len(),
+            s.entries.len()
+        ),
+        Screen::Library => format!(
             "{} entries · {} sites in the catalog",
             s.entries.len(),
             sources::len()
         ),
         Screen::Explore => format!("{} sites · {}", sources::len(), kind_summary()),
-        Screen::Entry(i) => format!("Collection · {}", s.entries[i].media.label()),
+        Screen::Downloads => format!(
+            "{} chapters stored · {:.1} MB",
+            s.downloaded.len(),
+            cache::size_on_disk() as f64 / 1_048_576.0
+        ),
+        Screen::Settings => "Defaults for the app".to_string(),
+        Screen::Entry(i) => format!("Library · {}", s.entries[i].media.label()),
         Screen::Source(d) => format!("Explore · {d}"),
         Screen::Reader => "Reading".to_string(),
     }
 }
 
-/// Collection | Explore, as a two-part segmented control.
+/// Recent | Library | Explore | Downloads.
 fn tab_bar(s: &State, t: &tok::Theme) -> El {
-    let in_explore = matches!(s.screen, Screen::Explore | Screen::Source(_));
+    let active = match s.screen {
+        Screen::Recent => 0,
+        Screen::Library | Screen::Entry(_) | Screen::Reader => 1,
+        Screen::Explore | Screen::Source(_) => 2,
+        Screen::Downloads => 3,
+        Screen::Settings => 4,
+    };
+    let tab = |label: &'static str, key: &'static str, index: usize, to: Screen| {
+        let on = active == index;
+        el()
+            .key(key)
+            .role("tab")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .px(14.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(if on { t.card } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut State| {
+                s.screen = to;
+                if to == Screen::Downloads {
+                    s.downloaded = cache::downloaded_chapters();
+                }
+            })
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(if on { t.text } else { t.text_secondary }),
+            )
+    };
+
     el()
         .padding(2.0)
         .radius(tok::radius::MD)
         .fill(t.control_track)
         .self_start()
         .child(
-            row().gap(2.0).child(
-                el().key("tab-collection")
-                    .role("tab")
-                    .label("Collection")
-                    .focusable(true)
-                    .px(14.0)
-                    .py(6.0)
-                    .radius(6.0)
-                    .fill(if in_explore { Color::TRANSPARENT } else { t.card })
-                    .on_press(|s: &mut State| s.screen = Screen::Collection)
-                    .child(
-                        text("Collection")
-                            .font(type_::LABEL)
-                            .color(if in_explore { t.text_secondary } else { t.text }),
-                    ),
-            )
-            .child(
-                el().key("tab-explore")
-                    .role("tab")
-                    .label("Explore")
-                    .focusable(true)
-                    .px(14.0)
-                    .py(6.0)
-                    .radius(6.0)
-                    .fill(if in_explore { t.card } else { Color::TRANSPARENT })
-                    .on_press(|s: &mut State| s.screen = Screen::Explore)
-                    .child(
-                        text("Explore")
-                            .font(type_::LABEL)
-                            .color(if in_explore { t.text } else { t.text_secondary }),
-                    ),
-            ),
+            row().gap(2.0)
+                .child(tab("Recent", "tab-recent", 0, Screen::Recent))
+                .child(tab("Library", "tab-library", 1, Screen::Library))
+                .child(tab("Explore", "tab-explore", 2, Screen::Explore))
+                .child(tab("Downloads", "tab-downloads", 3, Screen::Downloads))
+                .child(tab("Settings", "tab-settings", 4, Screen::Settings)),
         )
 }
 
-/// The collection: one card per entry, in a scroll column.
-fn collection(s: &State, dark: bool, t: &tok::Theme) -> El {
+/// A quiet chip used for secondary actions.
+fn small_chip(
+    label: &'static str,
+    key: &'static str,
+    active: bool,
+    t: &tok::Theme,
+    f: fn(&mut State),
+) -> El {
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .px(10.0)
+        .py(6.0)
+        .radius(tok::radius::SM)
+        .fill(if active { t.card } else { t.control_track })
+        .hover(t.hover)
+        .press_scale(0.97)
+        .on_press(f)
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(if active { t.text } else { t.text_secondary }),
+        )
+}
+
+/// Recent: what was being read, newest first.
+fn recent(s: &State, dark: bool, t: &tok::Theme) -> El {
+    if s.progress.is_empty() {
+        return col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .child(
+                text("Nothing in progress yet")
+                    .font(tok::TextStyle::new(16.0, 600.0))
+                    .color(t.text),
+            )
+            .child(
+                text("Open something from your library, and where you stopped shows up here.")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            )
+            .child(small_chip("Go to library", "recent-to-library", false, t, |s: &mut State| {
+                s.screen = Screen::Library
+            }));
+    }
+
+    let rows = s.progress.iter().map(|p| {
+        let index = s.entries.iter().position(|e| e.title == p.title);
+        let entry = index.and_then(|i| s.entries.get(i));
+        let media = entry.map(|e| e.media).unwrap_or(Media::Manual);
+        let accent = tok::accent(media.accent(), dark);
+        let cover = index
+            .and_then(|i| s.covers.get(&i))
+            .filter(|px| px.size().0 > 0)
+            .map(|px| el().size(44.0, 60.0).radius(6.0).pixels_fit(px, SurfaceFit::Fill))
+            .unwrap_or_else(|| {
+                el().size(44.0, 60.0)
+                    .radius(6.0)
+                    .fill(accent)
+                    .center()
+                    .child(
+                        text(entry.map(|e| e.cover_mark).unwrap_or("?"))
+                            .font(tok::TextStyle::new(14.0, 700.0))
+                            .color(rune::oklch(0.99, 0.0, 0.0)),
+                    )
+            });
+
+        row()
+            .key(format!("recent-{}", p.title))
+            .role("button")
+            .label(p.title.as_str())
+            .focusable(true)
+            .w_full()
+            .padding(10.0)
+            .gap(12.0)
+            .items_center()
+            .radius(tok::radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .hover(t.hover)
+            .press_scale(0.997)
+            .on_press(move |s: &mut State| {
+                if let Some(index) = index {
+                    s.open_progress(index);
+                }
+            })
+            .child(cover)
+            .child(
+                col()
+                    .gap(3.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(p.title.as_str())
+                            .font(tok::TextStyle::new(14.0, 600.0))
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!(
+                            "{} · page {} / {}",
+                            p.label,
+                            p.page + 1,
+                            p.page_count
+                        ))
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                    ),
+            )
+            .child(text("Continue").font(type_::LABEL).color(accent))
+    });
+
+    viewport(col().w_full().gap(8.0).children(rows))
+}
+
+/// The library: one card per entry, in a scroll column.
+fn library(s: &State, dark: bool, t: &tok::Theme) -> El {
     let cards = s.entries.iter().enumerate().map(|(i, e)| {
         let cover = s.readers.get(&i).map(|r| &r.cover).or_else(|| s.covers.get(&i)).filter(|p| p.size().0 > 0);
         card(e, i, i == s.selected, dark, t, cover)
@@ -814,14 +1145,38 @@ fn explore(s: &State, t: &tok::Theme) -> El {
         .on_edit(|s: &mut State| &mut s.query);
 
     let search = el()
-        .w_full()
+        .grow(1.0)
         .padding(10.0)
         .radius(tok::radius::SM)
         .fill(t.card)
         .border(1.0, t.card_border)
         .child(field);
 
-    let mut stack = col().w_full().gap(2.0).child(search);
+    let views = el()
+        .padding(2.0)
+        .radius(tok::radius::MD)
+        .fill(t.control_track)
+        .child(
+            row().gap(2.0)
+                .child(choice_chip(
+                    "List",
+                    "view-list".into(),
+                    s.explore_view == ExploreView::List,
+                    t,
+                    |s: &mut State| s.explore_view = ExploreView::List,
+                ))
+                .child(choice_chip(
+                    "Icons",
+                    "view-icons".into(),
+                    s.explore_view == ExploreView::Grid,
+                    t,
+                    |s: &mut State| s.explore_view = ExploreView::Grid,
+                )),
+        );
+
+    let mut stack = col().w_full().gap(10.0).child(
+        row().w_full().gap(10.0).items_center().child(search).child(views),
+    );
     if found.len() != sources::len() {
         stack = stack.child(
             text(format!("{} of {} sites", found.len(), sources::len()))
@@ -831,9 +1186,49 @@ fn explore(s: &State, t: &tok::Theme) -> El {
                 .py(4.0),
         );
     }
-    stack = stack.children(found.iter().map(|site| source_row(site, t)));
+    stack = match s.explore_view {
+        ExploreView::List => stack.children(found.iter().map(|site| source_row(site, t))),
+        ExploreView::Grid => {
+            let tiles = found.chunks(7).map(|chunk| {
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .children(chunk.iter().map(|site| source_tile(site, t)))
+            });
+            stack.child(col().w_full().gap(8.0).children(tiles))
+        }
+    };
 
     viewport(stack)
+}
+
+/// One tile of the icon grid: the badge, then the site's name under it.
+fn source_tile(site: &'static sources::Site, t: &tok::Theme) -> El {
+    let domain: &'static str = site.domain.as_str();
+    col()
+        .key(format!("tile-{}", site.name))
+        .role("button")
+        .label(site.title.as_str())
+        .focusable(true)
+        .size(100.0, 92.0)
+        .gap(6.0)
+        .padding(6.0)
+        .items_center()
+        .radius(tok::radius::MD)
+        .hover(t.hover)
+        .press_scale(0.97)
+        .on_press(move |s: &mut State| {
+            s.screen = Screen::Source(domain);
+            s.load(domain);
+        })
+        .child(initial_badge(&site.title, 40.0, t))
+        .child(
+            text(site.title.as_str())
+                .font(tok::TextStyle::new(11.0, 500.0))
+                .color(t.text)
+                .align(rune::Align::Center)
+                .truncate(),
+        )
 }
 
 /// One row of the catalog: badge, name, host, kind and locale. Pressing opens the site.
@@ -966,7 +1361,7 @@ fn entry(s: &State, index: usize, dark: bool, t: &tok::Theme) -> El {
         col()
             .w_full()
             .gap(18.0)
-            .child(back_chip("Collection", Screen::Collection, t))
+            .child(back_chip("Library", Screen::Library, t))
             .child(row().w_full().gap(20.0).items_start().child(cover).child(details))
             .child(chapters(s, index, t)),
     )
@@ -1209,7 +1604,7 @@ fn reading(s: &State, t: &tok::Theme) -> El {
         .and_then(|x| x.chapters.get(reading.chapter))
         .map(|c| c.label.as_str())
         .unwrap_or("Chapter");
-    let page_label = if s.mode == ReadMode::Webtoon {
+    let page_label = if s.settings.mode == ReadMode::Webtoon {
         format!("{} pages", reading.page_count)
     } else {
         format!("page {} / {}", reading.page + 1, reading.page_count)
@@ -1221,7 +1616,7 @@ fn reading(s: &State, t: &tok::Theme) -> El {
         .gap(12.0)
         .child(nav_chip("Close", t, |s| {
             s.reading = None;
-            s.screen = Screen::Collection;
+            s.screen = Screen::Library;
         }))
         .child(
             col()
@@ -1247,13 +1642,13 @@ fn reading(s: &State, t: &tok::Theme) -> El {
                 .fill(t.control_track)
                 .child(
                     row().gap(2.0)
-                        .child(mode_chip("Manga", ReadMode::Manga, s.mode, t))
-                        .child(mode_chip("Comic", ReadMode::Comic, s.mode, t))
-                        .child(mode_chip("Webtoon", ReadMode::Webtoon, s.mode, t)),
+                        .child(mode_chip("Manga", ReadMode::Manga, s.settings.mode, t))
+                        .child(mode_chip("Comic", ReadMode::Comic, s.settings.mode, t))
+                        .child(mode_chip("Webtoon", ReadMode::Webtoon, s.settings.mode, t)),
                 ),
         );
 
-    let page = if s.mode == ReadMode::Webtoon {
+    let page = if s.settings.mode == ReadMode::Webtoon {
         webtoon_strip(reading, t)
     } else {
         match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
@@ -1304,11 +1699,11 @@ fn reading(s: &State, t: &tok::Theme) -> El {
 
     let nav = {
         let mut paging = row().gap(8.0);
-        if s.mode != ReadMode::Webtoon {
+        if s.settings.mode != ReadMode::Webtoon {
             let previous = nav_chip("Previous page", t, |s| s.turn_page(-1));
             let next = nav_chip("Next page", t, |s| s.turn_page(1));
             // Manga reads right to left, so its "next" sits on the left.
-            paging = if s.mode == ReadMode::Manga {
+            paging = if s.settings.mode == ReadMode::Manga {
                 paging.child(next).child(previous)
             } else {
                 paging.child(previous).child(next)
@@ -1357,7 +1752,7 @@ fn mode_chip(label: &'static str, mode: ReadMode, current: ReadMode, t: &tok::Th
         .fill(if active { t.card } else { Color::TRANSPARENT })
         .hover(t.hover)
         .press_scale(0.97)
-        .on_press(move |s: &mut State| s.mode = mode)
+        .on_press(move |s: &mut State| { s.settings.mode = mode; s.save_settings(); })
         .child(
             text(label)
                 .font(tok::TextStyle::new(11.5, 500.0))
@@ -1716,8 +2111,8 @@ fn card(
         .child(body)
 }
 
-/// Flips the appearance the app pins, without needing the system setting.
-fn appearance_toggle(dark: bool, t: &tok::Theme) -> El {
+/// Cycles the appearance: follow the system, dark, light.
+fn appearance_toggle(current: Appearance, t: &tok::Theme) -> El {
     el()
         .key("appearance")
         .role("button")
@@ -1729,23 +2124,311 @@ fn appearance_toggle(dark: bool, t: &tok::Theme) -> El {
         .fill(t.control_track)
         .hover(t.hover)
         .press_scale(0.97)
-        .on_press(move |s: &mut State| s.dark = Some(!dark))
+        .on_press(|s: &mut State| {
+            s.settings.appearance = match s.settings.appearance {
+                Appearance::System => Appearance::Dark,
+                Appearance::Dark => Appearance::Light,
+                Appearance::Light => Appearance::System,
+            };
+            s.save_settings();
+        })
         .child(
-            text(if dark { "Light mode" } else { "Dark mode" })
-                .font(type_::LABEL)
-                .color(t.text),
+            text(match current {
+                Appearance::System => "Auto",
+                Appearance::Dark => "Dark",
+                Appearance::Light => "Light",
+            })
+            .font(type_::LABEL)
+            .color(t.text),
         )
+}
+
+/// One option in a settings row.
+fn choice_chip(
+    label: &'static str,
+    key: String,
+    active: bool,
+    t: &tok::Theme,
+    f: fn(&mut State),
+) -> El {
+    el()
+        .key(key)
+        .role("radio")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .px(10.0)
+        .py(5.0)
+        .radius(6.0)
+        .fill(if active { t.card } else { Color::TRANSPARENT })
+        .hover(t.hover)
+        .press_scale(0.97)
+        .on_press(f)
+        .child(
+            text(label)
+                .font(tok::TextStyle::new(11.5, 500.0))
+                .color(if active { t.text } else { t.text_secondary }),
+        )
+}
+
+/// Settings: the defaults every screen starts from.
+fn settings(s: &State, t: &tok::Theme) -> El {
+    let row_of = |title: &'static str, note: &'static str, choices: El| {
+        row()
+            .w_full()
+            .padding(12.0)
+            .gap(16.0)
+            .items_center()
+            .radius(tok::radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                col().gap(3.0).grow(1.0).min_w(0.0)
+                    .child(
+                        text(title)
+                            .font(tok::TextStyle::new(13.0, 600.0))
+                            .color(t.text),
+                    )
+                    .child(text(note).font(type_::BODY).color(t.text_secondary).wrap()),
+            )
+            .child(
+                el()
+                    .padding(2.0)
+                    .radius(tok::radius::MD)
+                    .fill(t.control_track)
+                    .child(row().gap(2.0).child(choices)),
+            )
+    };
+
+    let appearance = row().gap(2.0)
+        .child(choice_chip("Auto", "set-appearance-auto".into(), s.settings.appearance == Appearance::System, t, |s: &mut State| {
+            s.settings.appearance = Appearance::System;
+            s.save_settings();
+        }))
+        .child(choice_chip("Dark", "set-appearance-dark".into(), s.settings.appearance == Appearance::Dark, t, |s: &mut State| {
+            s.settings.appearance = Appearance::Dark;
+            s.save_settings();
+        }))
+        .child(choice_chip("Light", "set-appearance-light".into(), s.settings.appearance == Appearance::Light, t, |s: &mut State| {
+            s.settings.appearance = Appearance::Light;
+            s.save_settings();
+        }));
+
+    let mode = row().gap(2.0)
+        .child(choice_chip("Manga", "set-mode-manga".into(), s.settings.mode == ReadMode::Manga, t, |s: &mut State| {
+            s.settings.mode = ReadMode::Manga;
+            s.save_settings();
+        }))
+        .child(choice_chip("Comic", "set-mode-comic".into(), s.settings.mode == ReadMode::Comic, t, |s: &mut State| {
+            s.settings.mode = ReadMode::Comic;
+            s.save_settings();
+        }))
+        .child(choice_chip("Webtoon", "set-mode-webtoon".into(), s.settings.mode == ReadMode::Webtoon, t, |s: &mut State| {
+            s.settings.mode = ReadMode::Webtoon;
+            s.save_settings();
+        }));
+
+    let count = row().gap(2.0)
+        .child(choice_chip("1", "set-download-1".into(), s.settings.download_count == 1, t, |s: &mut State| {
+            s.settings.download_count = 1;
+            s.save_settings();
+        }))
+        .child(choice_chip("5", "set-download-5".into(), s.settings.download_count == 5, t, |s: &mut State| {
+            s.settings.download_count = 5;
+            s.save_settings();
+        }))
+        .child(choice_chip("10", "set-download-10".into(), s.settings.download_count == 10, t, |s: &mut State| {
+            s.settings.download_count = 10;
+            s.save_settings();
+        }))
+        .child(choice_chip("All", "set-download-all".into(), s.settings.download_count == 0, t, |s: &mut State| {
+            s.settings.download_count = 0;
+            s.save_settings();
+        }));
+
+    viewport(
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(row_of(
+                "Appearance",
+                "Follow the system, or pin the app to one look.",
+                appearance,
+            ))
+            .child(row_of(
+                "Reading layout",
+                "The layout every chapter opens in; the reader can still switch it per chapter.",
+                mode,
+            ))
+            .child(row_of(
+                "Default download",
+                "How many of the newest chapters the Download button takes.",
+                count,
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(16.0)
+                    .items_center()
+                    .radius(tok::radius::MD)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        col().gap(3.0).grow(1.0).min_w(0.0)
+                            .child(
+                                text("Storage")
+                                    .font(tok::TextStyle::new(13.0, 600.0))
+                                    .color(t.text),
+                            )
+                            .child(
+                                text(cache::location().display().to_string())
+                                    .font(tok::TextStyle::new(11.5, 400.0))
+                                    .color(t.text_secondary)
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        text(format!(
+                            "{:.1} MB",
+                            cache::size_on_disk() as f64 / 1_048_576.0
+                        ))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                    ),
+            ),
+    )
+}
+
+/// Downloads: every chapter stored locally, ready to read offline.
+fn downloads(s: &State, t: &tok::Theme) -> El {
+    if s.downloaded.is_empty() {
+        return col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .child(
+                text("Nothing downloaded yet")
+                    .font(tok::TextStyle::new(16.0, 600.0))
+                    .color(t.text),
+            )
+            .child(
+                text("Download chapters from an entry, and they show up here to read offline.")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            );
+    }
+
+    let rows = s.downloaded.iter().map(|chapter| {
+        let url = chapter.url.clone();
+        let key = format!("download-{}", chapter.url);
+        let series = if chapter.series.is_empty() {
+            chapter.label.clone()
+        } else {
+            chapter.series.clone()
+        };
+        let size = cache::chapter_size(chapter) as f64 / 1_048_576.0;
+        let delete_url = chapter.url.clone();
+
+        row()
+            .key(key)
+            .role("button")
+            .label(series.as_str())
+            .focusable(true)
+            .w_full()
+            .padding(10.0)
+            .gap(12.0)
+            .items_center()
+            .radius(tok::radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .hover(t.hover)
+            .press_scale(0.997)
+            .on_press(move |s: &mut State| s.open_download(&url))
+            .child(initial_badge(&series, 26.0, t))
+            .child(
+                col()
+                    .gap(3.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(series.as_str())
+                            .font(tok::TextStyle::new(13.0, 600.0))
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{} · {} {} · {size:.1} MB", chapter.label, chapter.pages.len(), if chapter.pages.len() == 1 { "page" } else { "pages" }))
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
+                    ),
+            )
+            .child(
+                el()
+                    .key(format!("delete-{}", chapter.url))
+                    .role("button")
+                    .label(format!("Delete {}", chapter.label))
+                    .focusable(true)
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(tok::radius::SM)
+                    .fill(t.control_track)
+                    .hover(t.hover)
+                    .press_scale(0.97)
+                    .on_press(move |s: &mut State| {
+                        cache::forget_chapter(&delete_url);
+                        s.downloaded = cache::downloaded_chapters();
+                    })
+                    .child(
+                        text("Delete")
+                            .font(tok::TextStyle::new(11.5, 500.0))
+                            .color(t.text_secondary),
+                    ),
+            )
+    });
+
+    viewport(col().w_full().gap(8.0).children(rows))
 }
 
 // --- headless scenes ---------------------------------------------------------------------------
 
 fn scene_collection(s: &mut State) {
     s.selected = 2;
+    s.screen = Screen::Library;
 }
 
 fn scene_light(s: &mut State) {
     s.selected = 2;
-    s.dark = Some(false);
+    s.screen = Screen::Library;
+    s.settings.appearance = Appearance::Light;
+}
+
+fn scene_recent(s: &mut State) {
+    s.screen = Screen::Recent;
+    s.progress = vec![Progress {
+        title: "The Survival Story of the Sword King in Another World".to_string(),
+        host: "demonicscans.org".to_string(),
+        chapter: 0,
+        label: "Chapter 308".to_string(),
+        page: 4,
+        page_count: 39,
+        updated: 1,
+    }];
+}
+
+fn scene_downloads(s: &mut State) {
+    s.screen = Screen::Downloads;
+    s.downloaded = cache::downloaded_chapters();
+}
+
+fn scene_settings(s: &mut State) {
+    s.screen = Screen::Settings;
+}
+
+fn scene_explore_grid(s: &mut State) {
+    s.screen = Screen::Explore;
+    s.explore_view = ExploreView::Grid;
 }
 
 fn scene_entry(s: &mut State) {
@@ -1865,7 +2548,7 @@ fn scene_reader(s: &mut State) {
 /// The reader in manga layout: the whole page, right to left.
 fn scene_reader_manga(s: &mut State) {
     scene_reader(s);
-    s.mode = ReadMode::Manga;
+    s.settings.mode = ReadMode::Manga;
 }
 
 /// The webtoon strip before anything is decoded: placeholders with the pages' real heights.
@@ -1881,7 +2564,11 @@ fn scene_reader_loading(s: &mut State) {
 fn main() {
     let app = rune::App::new(AppSpec::<State> {
         scenes: &[
-            ("collection", scene_collection),
+            ("library", scene_collection),
+            ("recent", scene_recent),
+            ("downloads", scene_downloads),
+            ("settings", scene_settings),
+            ("explore-grid", scene_explore_grid),
             ("light", scene_light),
             ("entry", scene_entry),
             ("explore", scene_explore),
@@ -1906,16 +2593,16 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     match ev.key {
         Key::Left => {
-            s.turn_page(if s.mode == ReadMode::Manga { 1 } else { -1 });
+            s.turn_page(if s.settings.mode == ReadMode::Manga { 1 } else { -1 });
             true
         }
         Key::Right => {
-            s.turn_page(if s.mode == ReadMode::Manga { -1 } else { 1 });
+            s.turn_page(if s.settings.mode == ReadMode::Manga { -1 } else { 1 });
             true
         }
         Key::Escape => {
             s.reading = None;
-            s.screen = Screen::Collection;
+            s.screen = Screen::Library;
             true
         }
         _ => false,
@@ -1947,7 +2634,8 @@ mod tests {
 
     #[test]
     fn every_entry_gets_a_card() {
-        let rt = runtime();
+        let mut rt = runtime();
+        press(&mut rt, "tab-library");
         for i in 0..4 {
             assert!(rt.find(&format!("card-{i}")).is_some(), "card-{i} is on screen");
         }
@@ -1956,12 +2644,13 @@ mod tests {
     #[test]
     fn pressing_a_card_opens_it() {
         let mut rt = runtime();
+        press(&mut rt, "tab-library");
         press(&mut rt, "card-1");
         assert_eq!(rt.state.screen, Screen::Entry(1));
         assert!(rt.find("open-site").is_some(), "the entry offers a link to its site");
         assert!(rt.find("back").is_some());
         press(&mut rt, "back");
-        assert_eq!(rt.state.screen, Screen::Collection);
+        assert_eq!(rt.state.screen, Screen::Library);
     }
 
     #[test]
@@ -1972,8 +2661,8 @@ mod tests {
         assert!(rt.find("query").is_some(), "explore has the search field");
         assert!(rt.find("card-0").is_none());
 
-        press(&mut rt, "tab-collection");
-        assert_eq!(rt.state.screen, Screen::Collection);
+        press(&mut rt, "tab-library");
+        assert_eq!(rt.state.screen, Screen::Library);
         assert!(rt.find("card-0").is_some());
     }
 
@@ -2058,7 +2747,74 @@ mod tests {
     fn the_appearance_toggle_pins_a_theme() {
         let mut rt = runtime();
         press(&mut rt, "appearance");
-        assert_eq!(rt.state.dark, Some(false), "dark follows the system until pinned");
+        assert_eq!(rt.state.settings.appearance, Appearance::Dark, "one press pins dark");
+    }
+
+    /// Writes a tiny fake chapter into the cache, for tests that need one without the network.
+    fn cache_fake_chapter(url: &str, count: usize) {
+        cache::forget_chapter(url);
+        let image = image::RgbaImage::from_pixel(40, 60, image::Rgba([20, 40, 80, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut pages = Vec::new();
+        for i in 0..count {
+            let file = format!("{i:04}.img");
+            cache::write_page(url, &file, &png);
+            pages.push(cache::ChapterPage { file, w: 40, h: 60 });
+        }
+        cache::save_chapter(&cache::CachedChapter {
+            url: url.to_string(),
+            label: "Chapter 232".to_string(),
+            series: "Test".to_string(),
+            pages,
+        });
+    }
+
+    #[test]
+    fn the_five_tabs_navigate() {
+        let mut rt = runtime();
+        for (key, screen) in [
+            ("tab-library", Screen::Library),
+            ("tab-explore", Screen::Explore),
+            ("tab-downloads", Screen::Downloads),
+            ("tab-settings", Screen::Settings),
+            ("tab-recent", Screen::Recent),
+        ] {
+            press(&mut rt, key);
+            assert_eq!(rt.state.screen, screen, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_settings_screen_lists_its_defaults() {
+        let mut rt = runtime();
+        press(&mut rt, "tab-settings");
+        for key in [
+            "set-appearance-auto",
+            "set-appearance-dark",
+            "set-mode-manga",
+            "set-mode-webtoon",
+            "set-download-1",
+            "set-download-all",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is on the settings screen");
+        }
+    }
+
+    #[test]
+    fn the_downloads_screen_lists_what_is_stored() {
+        let url = "https://demonicscans.org/chaptered.php?manga=9&chapter=1";
+        cache_fake_chapter(url, 2);
+        let mut state = State::new(None);
+        state.downloaded = cache::downloaded_chapters();
+        state.screen = Screen::Downloads;
+        let mut rt = Runtime::new(state, view, (900.0, 720.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        assert!(rt.find(&format!("download-{url}")).is_some());
+        assert!(rt.find(&format!("delete-{url}")).is_some());
+        cache::forget_chapter(url);
     }
 
     /// End to end against the live site: search → series page → chapters → cover, then cache.
@@ -2086,7 +2842,7 @@ mod tests {
 
         cache::forget_chapter(&chapter.url);
         let started = std::time::Instant::now();
-        let pages = download_chapter("demonicscans.org", &chapter, &|_| {}).expect("downloads");
+        let pages = download_chapter("demonicscans.org", &series.title, &chapter, &|_| {}).expect("downloads");
         eprintln!(
             "downloaded {} pages in {:.1} s",
             pages.len(),
@@ -2142,6 +2898,7 @@ mod tests {
         cache::save_chapter(&cache::CachedChapter {
             url: url.to_string(),
             label: "Chapter 232".to_string(),
+            series: "Test".to_string(),
             pages,
         });
 
@@ -2169,14 +2926,14 @@ mod tests {
         assert_eq!(reading.queued.len(), 9, "pages 0..=8 are queued");
 
         // Layout options: manga, comic, webtoon — and the picker remembers the choice.
-        assert_eq!(rt.state.mode, ReadMode::Webtoon);
+        assert_eq!(rt.state.settings.mode, ReadMode::Webtoon);
         for (chip, mode) in [
             ("mode-Manga", ReadMode::Manga),
             ("mode-Comic", ReadMode::Comic),
             ("mode-Webtoon", ReadMode::Webtoon),
         ] {
             press(&mut rt, chip);
-            assert_eq!(rt.state.mode, mode, "{chip} selects {mode:?}");
+            assert_eq!(rt.state.settings.mode, mode, "{chip} selects {mode:?}");
             assert_eq!(
                 rt.find("nav-Next page").is_some(),
                 mode != ReadMode::Webtoon,

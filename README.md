@@ -35,7 +35,11 @@ Rune draws, lays out, animates and renders everything itself (GPU), so there is 
 cargo run           # open the window
 cargo test          # headless view + parser tests
 cargo test -- --ignored   # the three tests that hit demonicscans.org live
-cargo run -- --snap demo/library.png --scene collection     # render headlessly
+cargo run -- --snap demo/library.png --scene library        # render headlessly
+cargo run -- --snap demo/recent.png --scene recent
+cargo run -- --snap demo/downloads.png --scene downloads
+cargo run -- --snap demo/settings.png --scene settings
+cargo run -- --snap demo/explore-grid.png --scene explore-grid
 cargo run -- --snap demo/entry.png --scene entry
 cargo run -- --snap demo/explore.png --scene explore
 cargo run -- --snap demo/source.png --scene source
@@ -49,9 +53,13 @@ downloaded it.
 
 ## Screens
 
-Two tabs, top left, plus the appearance toggle on the right:
+Five tabs, top left — **Recent**, **Library**, **Explore**, **Downloads**, **Settings** — with the
+settings chip and the appearance toggle on the right.
 
-**Collection** — your entries as cards. Pressing a card opens the entry: cover, title, media,
+**Recent** — where you left off: one row per series in progress (cover, chapter, page), pressing it
+resumes at that page. Progress is written to the cache folder as you read.
+
+**Library** — your entries as cards. Pressing a card opens the entry: cover, title, media,
 description, where it came from, **Open on site**, and — for a source with a scraper — the whole
 **chapter list**, parsed from the series page.
 
@@ -64,30 +72,29 @@ chapter's row becomes **Read**, which opens the reader, with three layouts picke
 real proportions with a Page N - loading... placeholder, so the scroll length is right before
 anything decodes and you can see what is still coming; scrolling queues the pages as they come into
 view, and they decode one at a time. Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
-closes the reader. Pages after the current one are preloaded one at a time (the current page plus
-eight ahead), so turning is instant without holding a whole chapter in memory. Rows still offer
-**Open** for the browser, and **Refresh** re-reads the site. Favorites, status, progress and lists
-aren't modelled yet.
+closes the reader. Rows still offer **Open** for the browser, and **Refresh** re-reads the site.
 
-![The reader, showing a page from the local cache](demo/reader.png)
-
-The cover comes from the site too: the parser finds the series page from the title, downloads the
-cover image, and decodes it into the window. It's saved next to the chapter list, so a second open
-is instant and works offline, and the collection card shows it without any network.
-
-**Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog. Pressing a
-site opens its page:
+**Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog, in two
+display forms: a **List** of rows, or **Icons** — a grid of badges with the name underneath.
+Pressing a site opens its page:
 
 - With a scraper (DemonicScans today) it fetches the site's **latest updates** on a worker thread
   and lists them — title, newest chapter, and a press to open the series on the site. Retry is
   offered when the fetch fails.
 - Without one it says so, and shows what the catalog knows instead of pretending.
 
+**Downloads** — every chapter stored locally: series, chapter, page count, size, with **Delete** per
+row and a press to read it. The header totals what the cache holds.
+
+**Settings** — the defaults every screen starts from: appearance (auto/dark/light), reading layout,
+default download count, and the cache folder with its size. Saved to the cache folder.
+
 Site badges are initial letters for now (the catalogs carry no icon URLs); real favicons are a
 follow-up.
 
-Scenes live in `main()`'s `AppSpec`: `library` selects the second entry, `light` also pins the
-light appearance.
+Scenes live in `main()`'s `AppSpec`: one per screen, so `recent`, `downloads`, `settings` and
+`explore-grid` all render headlessly. `source` fakes its page so snapshots don't depend on the
+network, and `entry` uses the cached cover when the live test has downloaded it.
 
 ## What's on screen
 
@@ -158,6 +165,8 @@ which can be written from that thread and wakes the window itself.
 `src/cache.rs` keeps what a read produced, so the second open needs no network:
 
 ```
+%LOCALAPPDATA%\otaku-tracker\cache\settings\*.json              appearance, layout, download count
+%LOCALAPPDATA%\otaku-tracker\cache\progress\*.json              where each series was left off
 %LOCALAPPDATA%\otaku-tracker\cache\series\<hash>.json           parsed series (cover URL, chapters)
 %LOCALAPPDATA%\otaku-tracker\cache\covers\<hash>.img            the cover image, as downloaded
 %LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\index.json   page files + their pixel sizes

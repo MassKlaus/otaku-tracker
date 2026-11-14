@@ -81,6 +81,104 @@ pub fn location() -> PathBuf {
     dir()
 }
 
+/// Bytes on disk in the cache.
+pub fn size_on_disk() -> u64 {
+    fn walk(dir: &std::path::Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&entry.path(), total);
+            } else {
+                *total += meta.len();
+            }
+        }
+    }
+    let mut total = 0;
+    walk(&dir(), &mut total);
+    total
+}
+
+fn json_path(folder: &str, key: &str) -> PathBuf {
+    dir().join(folder).join(format!("{}.json", hash(key)))
+}
+
+/// Writes an app value (settings, progress) as JSON.
+pub fn save_json<T: serde::Serialize>(folder: &str, key: &str, value: &T) {
+    let path = json_path(folder, key);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(value) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Reads an app value back, ignoring anything unreadable.
+pub fn load_json<T: serde::de::DeserializeOwned>(folder: &str, key: &str) -> Option<T> {
+    let text = std::fs::read_to_string(json_path(folder, key)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Every value in one of the app's JSON folders.
+pub fn load_all<T: serde::de::DeserializeOwned>(folder: &str) -> Vec<T> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir().join(folder)) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str(&text) {
+                out.push(value);
+            }
+        }
+    }
+    out
+}
+
+/// Every downloaded chapter manifest on disk.
+pub fn downloaded_chapters() -> Vec<CachedChapter> {
+    let mut out = Vec::new();
+    // Each chapter lives in its own folder (`chapters/<hash>/index.json`).
+    let Ok(entries) = std::fs::read_dir(dir().join("chapters")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("index.json")) else {
+            continue;
+        };
+        if let Ok(chapter) = serde_json::from_str::<CachedChapter>(&text) {
+            out.push(chapter);
+        }
+    }
+    // Only what is actually complete: a manifest without its pages isn't a download.
+    out.retain(|c| !c.pages.is_empty() && c.pages.iter().all(|p| page_path(&c.url, &p.file).is_file()));
+    // Older manifests predate the series field; the cached series pages know it.
+    let series: Vec<Series> = load_all("series");
+    for chapter in &mut out {
+        if !chapter.series.is_empty() {
+            continue;
+        }
+        if let Some(found) = series.iter().find(|s| s.chapters.iter().any(|c| c.url == chapter.url)) {
+            chapter.series = found.title.clone();
+        }
+    }
+    out.sort_by(|a, b| a.series.cmp(&b.series).then_with(|| a.label.cmp(&b.label)));
+    out
+}
+
+/// Bytes one downloaded chapter takes on disk.
+pub fn chapter_size(chapter: &CachedChapter) -> u64 {
+    chapter
+        .pages
+        .iter()
+        .filter_map(|p| std::fs::metadata(page_path(&chapter.url, &p.file)).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// One page image of a downloaded chapter.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChapterPage {
@@ -94,6 +192,9 @@ pub struct ChapterPage {
 pub struct CachedChapter {
     pub url: String,
     pub label: String,
+    /// The series it belongs to; empty for manifests written before it was recorded.
+    #[serde(default)]
+    pub series: String,
     pub pages: Vec<ChapterPage>,
 }
 
@@ -186,6 +287,7 @@ mod tests {
         let chapter = CachedChapter {
             url: url.clone(),
             label: "Chapter 1".into(),
+            series: "Test".into(),
             pages: vec![ChapterPage { file: "0000.img".into(), w: 2, h: 2 }],
         };
         save_chapter(&chapter);
