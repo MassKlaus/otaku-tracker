@@ -90,11 +90,51 @@ pub fn series(domain: &str, url: &str) -> Result<Series, String> {
     }
 }
 
-/// Downloads an image and decodes it to straight-alpha RGBA, `(width, height, pixels)`.
-pub fn cover_rgba(url: &str) -> Result<(u32, u32, Vec<u8>), String> {
-    rgba_from_bytes(&get_bytes(url)?)
+/// The chapter's page images, in reading order.
+pub fn chapter_pages(domain: &str, url: &str) -> Result<Vec<String>, String> {
+    match domain {
+        "demonicscans.org" => {
+            let page = get_with_referer(url)?;
+            let pages = parse_demonic_chapter(&page);
+            if pages.is_empty() {
+                return Err("the chapter page lists no images".to_string());
+            }
+            Ok(pages)
+        }
+        other => Err(format!("No scraper for {other} yet")),
+    }
 }
 
+/// Downloads one page image (the CDN sometimes swaps hosts; try the mirror too).
+pub fn image_bytes(url: &str) -> Result<Vec<u8>, String> {
+    match get_bytes(url) {
+        Ok(bytes) => Ok(bytes),
+        Err(first) => {
+            let mirror = if url.contains("demoniclibs.com") {
+                url.replace("demoniclibs.com", "librarydm.com")
+            } else if url.contains("librarydm.com") {
+                url.replace("librarydm.com", "demoniclibs.com")
+            } else {
+                return Err(first);
+            };
+            get_bytes(&mirror).map_err(|_| first)
+        }
+    }
+}
+
+fn get_with_referer(url: &str) -> Result<String, String> {
+    ureq::get(url)
+        .set("User-Agent", "otaku-tracker/0.1 (+personal library)")
+        .set("Referer", "https://demonicscans.org/")
+        .timeout(std::time::Duration::from_secs(25))
+        .call()
+        .map_err(|e| describe(&e))?
+        .into_string()
+        .map_err(|e| format!("could not read the page: {e}"))
+}
+
+
+/// Downloads an image and decodes it to straight-alpha RGBA, `(width, height, pixels)`.
 /// Decodes image bytes (webp, jpeg, png…) to straight-alpha RGBA.
 pub fn rgba_from_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("could not decode the cover: {e}"))?;
@@ -162,8 +202,9 @@ pub fn search_best(domain: &str, title: &str) -> Result<Option<Hit>, String> {
 
 fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    ureq::get(url)
+    ureq::get(&encode_url(url))
         .set("User-Agent", "otaku-tracker/0.1 (+personal library)")
+        .set("Referer", "https://demonicscans.org/")
         .timeout(std::time::Duration::from_secs(25))
         .call()
         .map_err(|e| describe(&e))?
@@ -171,6 +212,20 @@ fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut buf)
         .map_err(|e| format!("could not read the image: {e}"))?;
     Ok(buf)
+}
+
+/// Percent-encodes the spaces and non-ASCII bytes of a URL path, leaving the structure intact.
+fn encode_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len() + 8);
+    for b in url.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'/' | b'?'
+            | b'&' | b'=' | b'%' | b'#' | b'+' | b',' | b'\'' | b'(' | b')' | b'@' | b'!' | b'$'
+            | b';' | b'*' | b'[' | b']' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// Percent-encodes a search query.
@@ -357,12 +412,30 @@ fn series_cover() -> &'static Regex {
 }
 
 /// One chapter anchor inside `#chapters-list`.
-fn chapters() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn chapters() -> &'static Regex {    static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"<a\s+href="(/chaptered\.php\?[^"]+)"\s+class="chplinks"[^>]*>\s*([^<]+)"#)
             .unwrap()
     })
+}
+
+/// Parses the page images out of a chapter page: `img.imgholder` on the site's CDN.
+fn parse_demonic_chapter(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in imgholder().captures_iter(body) {
+        let src = c[1].trim();
+        let cdn = src.contains("demoniclibs.com") || src.contains("librarydm.com");
+        if !cdn || out.iter().any(|u| u == src) {
+            continue;
+        }
+        out.push(src.to_string());
+    }
+    out
+}
+
+fn imgholder() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"class="imgholder"[^>]*src="([^"]+)""#).unwrap())
 }
 
 #[cfg(test)]
@@ -477,7 +550,8 @@ document.write('');
         let s = series("demonicscans.org", &first.url).expect("series page parses");
         assert!(s.chapters.len() > 5, "got {} chapters", s.chapters.len());
         assert!(s.cover.contains("thumbnails"));
-        let (w, h, rgba) = cover_rgba(&s.cover).expect("cover decodes");
+        let bytes = cover_bytes(&s.cover).expect("cover downloads");
+        let (w, h, rgba) = rgba_from_bytes(&bytes).expect("cover decodes");
         assert!(w > 50 && h > 50);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
     }

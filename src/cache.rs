@@ -81,6 +81,73 @@ pub fn location() -> PathBuf {
     dir()
 }
 
+/// One page image of a downloaded chapter.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChapterPage {
+    pub file: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// A downloaded chapter: where it came from, and its pages on disk.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedChapter {
+    pub url: String,
+    pub label: String,
+    pub pages: Vec<ChapterPage>,
+}
+
+fn chapter_dir(url: &str) -> PathBuf {
+    dir().join("chapters").join(hash(url))
+}
+
+pub fn chapter_meta_path(url: &str) -> PathBuf {
+    chapter_dir(url).join("index.json")
+}
+
+pub fn page_path(chapter_url: &str, file: &str) -> PathBuf {
+    chapter_dir(chapter_url).join("pages").join(file)
+}
+
+pub fn has_chapter(url: &str) -> bool {
+    load_chapter(url).is_some()
+}
+
+pub fn load_chapter(url: &str) -> Option<CachedChapter> {
+    let text = std::fs::read_to_string(chapter_meta_path(url)).ok()?;
+    let chapter: CachedChapter = serde_json::from_str(&text).ok()?;
+    let complete = !chapter.pages.is_empty()
+        && chapter.pages.iter().all(|p| page_path(url, &p.file).is_file());
+    complete.then_some(chapter)
+}
+
+pub fn save_chapter(chapter: &CachedChapter) {
+    let path = chapter_meta_path(&chapter.url);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(chapter) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn write_page(chapter_url: &str, file: &str, bytes: &[u8]) {
+    let path = page_path(chapter_url, file);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, bytes);
+}
+
+pub fn read_page(chapter_url: &str, file: &str) -> Option<Vec<u8>> {
+    std::fs::read(page_path(chapter_url, file)).ok()
+}
+
+#[allow(dead_code)] // kept for the delete-download action
+pub fn forget_chapter(url: &str) {
+    let _ = std::fs::remove_dir_all(chapter_dir(url));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +175,29 @@ mod tests {
         assert_eq!(load_series(d, t).as_ref(), Some(&series));
         forget(d, t);
         assert!(load_series(d, t).is_none());
+    }
+
+    #[test]
+    fn chapter_round_trip_needs_its_pages() {
+        let url = format!("https://test.invalid/c/{}", std::process::id());
+        forget_chapter(&url);
+        assert!(!has_chapter(&url));
+
+        let chapter = CachedChapter {
+            url: url.clone(),
+            label: "Chapter 1".into(),
+            pages: vec![ChapterPage { file: "0000.img".into(), w: 2, h: 2 }],
+        };
+        save_chapter(&chapter);
+        assert!(!has_chapter(&url), "a manifest without its pages isn't a download");
+
+        write_page(&url, "0000.img", &[1, 2, 3, 4]);
+        assert!(has_chapter(&url));
+        let loaded = load_chapter(&url).expect("the chapter loads");
+        assert_eq!(loaded.pages.len(), 1);
+        assert_eq!(read_page(&url, "0000.img").as_deref(), Some(&[1, 2, 3, 4][..]));
+
+        forget_chapter(&url);
+        assert!(load_chapter(&url).is_none());
     }
 }

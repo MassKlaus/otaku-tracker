@@ -39,6 +39,8 @@ cargo run -- --snap demo/library.png --scene collection     # render headlessly
 cargo run -- --snap demo/entry.png --scene entry
 cargo run -- --snap demo/explore.png --scene explore
 cargo run -- --snap demo/source.png --scene source
+
+cargo run -- --snap demo/reader.png --scene reader
 ```
 
 Scenes live in `main()`'s `AppSpec`, one per screen; the `source` scene fakes its page so the
@@ -51,8 +53,15 @@ Two tabs, top left, plus the appearance toggle on the right:
 
 **Collection** — your entries as cards. Pressing a card opens the entry: cover, title, media,
 description, where it came from, **Open on site**, and — for a source with a scraper — the whole
-**chapter list**, parsed from the series page. Pressing a chapter opens it in the browser;
+**chapter list**, parsed from the series page.
+
+**Download** takes 1, 5, 10 or all of the newest chapters: every page image is fetched on a worker
+thread, written under the local cache, and the progress line counts chapters and pages. A downloaded
+chapter's row becomes **Read**, which opens the reader: one page at a time at its own size, scrolling
+long webtoon strips, with page and chapter navigation. Rows still offer **Open** for the browser, and
 **Refresh** re-reads the site. Favorites, status, progress and lists aren't modelled yet.
+
+![The reader, showing a page from the local cache](demo/reader.png)
 
 The cover comes from the site too: the parser finds the series page from the title, downloads the
 cover image, and decodes it into the window. It's saved next to the chapter list, so a second open
@@ -123,29 +132,34 @@ show. NSFW-typed Kotatsu entries are dropped at generation time.
 | `latest(domain)` | `lastupdates.php` → recent series (`Listing { title, url, chapter, cover }`) |
 | `search(domain, q)` | `search.php?manga=` → hits (`Hit { title, url, cover }`) |
 | `series(domain, url)` | a series page → cover URL + every chapter (`Series { chapters }`) |
-| `cover_bytes(url)` / `rgba_from_bytes(..)` | the cover image, encoded and decoded |
+| `chapter_pages(domain, url)` | a chapter page → its page images (`img.imgholder` on the CDN) |
+| `cover_bytes(url)` / `image_bytes(url)` | the cover and the page images, encoded |
+| `rgba_from_bytes(..)` | any of those, decoded to straight-alpha RGBA |
 
 The site's search matches a *substring*, so a whole title finds nothing. `search_best` therefore
 queries the title's most distinctive words (longest first) and picks the hit with the most word
 overlap — that's how the entry's title resolves to
 `/manga/Survival-Story-of-a-Sword-King-in-a-Fantasy-World`.
 
-Everything blocking runs on a worker thread (`State::load`, `State::open_entry`) and lands through
-`AppHandle::update`; the cover is handed over as a `Pixels`, which can be written from that thread
-and wakes the window itself.
+Everything blocking runs on a worker thread (`State::load`, `State::open_entry`, `State::download`,
+`State::ensure_page`) and lands through `AppHandle::update`; images are handed over as `Pixels`,
+which can be written from that thread and wakes the window itself.
 
 ## Local cache
 
 `src/cache.rs` keeps what a read produced, so the second open needs no network:
 
 ```
-%LOCALAPPDATA%\otaku-tracker\cache\series\<hash>.json   parsed series (title, cover URL, chapters)
-%LOCALAPPDATA%\otaku-tracker\cache\covers\<hash>.img    the cover image, as downloaded
+%LOCALAPPDATA%\otaku-tracker\cache\series\<hash>.json           parsed series (cover URL, chapters)
+%LOCALAPPDATA%\otaku-tracker\cache\covers\<hash>.img            the cover image, as downloaded
+%LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\index.json   page files + their pixel sizes
+%LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\pages\*.img  the page images, as downloaded
 ```
 
-Keyed by site + the entry's title (the JSON carries the real page URL). `Refresh` on the entry calls
-`cache::forget` and reads the site again. Covers in the cache are decoded at startup, so collection
-cards show them without fetching anything.
+Series are keyed by site + the entry's title (the JSON carries the real page URL); chapters by their
+page URL. A chapter only counts as downloaded when its manifest is complete and every page file is
+there, so an interrupted batch resumes instead of believing itself finished. `Refresh` drops the
+series; the reader reads page files straight off disk and decodes them on a worker.
 
 Adding a site means adding its rules here and its domain to `supported`. The archived Kotatsu parsers
 are Kotlin, so nothing is imported from them — the catalog only tells us which sites exist.
