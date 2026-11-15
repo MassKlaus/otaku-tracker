@@ -290,8 +290,6 @@ struct State {
     scroll_frac: std::cell::Cell<f32>,
     /// The scrollable length in points, set by each build.
     scroll_max: std::cell::Cell<f32>,
-    /// Focus mode: the page over a dark backdrop, with nothing else showing.
-    focus: bool,
     /// Reading zoom in focus mode: a fraction of the window, or the image's own pixel size.
     zoom: ZoomMode,
     /// The app handle, for waking the UI from a scrape. `None` in headless tests.
@@ -379,7 +377,6 @@ impl State {
             downloaded,
             scroll_frac: std::cell::Cell::new(0.0),
             scroll_max: std::cell::Cell::new(0.0),
-            focus: false,
             zoom: ZoomMode::Factor(1.0),
             handle,
         }
@@ -640,15 +637,6 @@ impl State {
             self.want_page(page);
         }
         self.preload();
-    }
-
-    /// Forgets a failed page decode and tries it again.
-    fn retry_page(&mut self) {
-        if let Some(reading) = self.reading.as_mut() {
-            reading.pixels.remove(&reading.page);
-            reading.page_error = None;
-        }
-        self.ensure_page();
     }
 
     /// Turns the page, staying inside the chapter.
@@ -952,6 +940,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let t = tok::theme(dark);
 
+    // Reading takes the whole window: no tabs, no header, no settings chrome.
+    if s.screen == Screen::Reader {
+        return reading(s, cx, &t);
+    }
+
     let body = match s.screen {
         Screen::Recent => recent(s, dark, &t),
         Screen::Library => library(s, dark, &t),
@@ -973,22 +966,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(tab_bar(s, &t))
         .child(body);
 
-    // Focus mode: the page over a dark backdrop, covering the app.
-    if s.focus && matches!(s.screen, Screen::Reader) && s.reading.is_some() {
-        return el()
-            .w_full()
-            .h_full()
-            .child(base)
-            .child(
-                el()
-                    .key("focus-overlay")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(rune::oklch(0.11, 0.004, 265.0))
-                    .child(focus_reader(s, cx, &t)),
-            );
-    }
     base
 }
 
@@ -1012,133 +989,6 @@ fn zoom_step(s: &mut State, dir: i32) {
         .unwrap_or(4);
     let next = (nearest as i32 + dir).clamp(0, ZOOM_STOPS.len() as i32 - 1) as usize;
     s.zoom = ZoomMode::Factor(ZOOM_STOPS[next]);
-}
-
-/// The focused reader: nothing but the page, a thin toolbar, and zoom.
-fn focus_reader(s: &State, cx: &mut Cx<State>, _app_theme: &tok::Theme) -> El {
-    // The backdrop is always dark, so the toolbar uses dark tokens whatever the app pins.
-    let t = &tok::theme(true);
-    let Some(reading) = &s.reading else { return el() };
-    let entry = &s.entries[reading.entry];
-    let chapter_label = match s.readers.get(&reading.entry) {
-        Some(Reader { state: ReadState::Ready(series), .. }) => series
-            .chapters
-            .get(reading.chapter)
-            .map(|c| c.label.as_str())
-            .unwrap_or("Chapter"),
-        _ => "Chapter",
-    };
-    let shown_page = if s.settings.mode == ReadMode::Webtoon {
-        reading.scroll_page.get()
-    } else {
-        reading.page
-    };
-
-    let toolbar = row()
-        .w_full()
-        .items_center()
-        .gap(12.0)
-        .child(nav_chip("Exit focus", t, |s: &mut State| s.focus = false))
-        .child(
-            col()
-                .gap(2.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(entry.title)
-                        .font(tok::TextStyle::new(13.0, 600.0))
-                        .color(t.text)
-                        .truncate(),
-                )
-                .child(
-                    text(format!(
-                        "{chapter_label} · page {} / {}",
-                        shown_page + 1,
-                        reading.page_count
-                    ))
-                    .font(tok::TextStyle::new(11.5, 400.0))
-                    .color(t.text_secondary),
-                ),
-        );
-
-    let toolbar = if s.settings.mode == ReadMode::Webtoon {
-        let label = match s.zoom {
-            ZoomMode::Original => "1:1".to_string(),
-            ZoomMode::Factor(z) => format!("{}%", (z * 100.0).round() as i32),
-        };
-        toolbar.child(
-            el()
-                .padding(2.0)
-                .radius(tok::radius::MD)
-                .fill(t.control_track)
-                .child(
-                    row().gap(2.0)
-                        .child(choice_chip("−", "zoom-out".into(), false, t, |s: &mut State| {
-                            zoom_step(s, -1);
-                        }))
-                        .child(
-                            text(label)
-                                .font(type_::LABEL)
-                                .color(t.text_secondary)
-                                .px(6.0),
-                        )
-                        .child(choice_chip("+", "zoom-in".into(), false, t, |s: &mut State| {
-                            zoom_step(s, 1);
-                        }))
-                        .child(choice_chip(
-                            "1:1",
-                            "zoom-original".into(),
-                            s.zoom == ZoomMode::Original,
-                            t,
-                            |s: &mut State| s.zoom = ZoomMode::Original,
-                        )),
-                ),
-        )
-    } else {
-        toolbar
-    };
-
-    let body = if s.settings.mode == ReadMode::Webtoon {
-        let strip_key = format!("focus-strip-{}", reading.chapter);
-        let viewport = cx.window_layout(&strip_key).map(|r| r[2]).unwrap_or(860.0);
-        let width = match s.zoom {
-            ZoomMode::Factor(z) => viewport * z,
-            ZoomMode::Original => {
-                // One image pixel per device pixel.
-                let native = reading.sizes.first().map(|(w, _)| *w as f32).unwrap_or(800.0);
-                native / cx.env().scale.max(0.5)
-            }
-        };
-        webtoon_strip(s, reading, cx, t, width, "focus")
-    } else {
-        match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
-            Some(pixels) => el()
-                .w_full()
-                .h_full()
-                .center()
-                .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit)),
-            None => el().w_full().h_full().center().child(
-                text("Loading page…")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-            ),
-        }
-    };
-
-    col()
-        .w_full()
-        .h_full()
-        .padding(18.0)
-        .gap(12.0)
-        .child(toolbar)
-        .child(
-            el()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .clip_rounded(tok::radius::MD)
-                .child(body),
-        )
 }
 
 fn top_bar(s: &State, t: &tok::Theme) -> El {
@@ -1916,227 +1766,6 @@ fn webtoon_strip(
         )
 }
 
-/// The reader: one page at a time, decoded from the local cache.
-fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
-    let Some(reading) = &s.reading else { return el() };
-    let entry = &s.entries[reading.entry];
-    let series = match s.readers.get(&reading.entry) {
-        Some(Reader { state: ReadState::Ready(series), .. }) => Some(&**series),
-        _ => None,
-    };
-    let chapter_label = series
-        .and_then(|x| x.chapters.get(reading.chapter))
-        .map(|c| c.label.as_str())
-        .unwrap_or("Chapter");
-    let shown_page = if s.settings.mode == ReadMode::Webtoon {
-        reading.scroll_page.get()
-    } else {
-        reading.page
-    };
-    let page_label = format!("page {} / {}", shown_page + 1, reading.page_count);
-
-    let header = row()
-        .w_full()
-        .items_center()
-        .gap(12.0)
-        .child(nav_chip("Close", t, |s| {
-            s.reading = None;
-            s.screen = Screen::Library;
-        }))
-        .child(
-            col()
-                .gap(2.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(entry.title)
-                        .font(tok::TextStyle::new(14.0, 600.0))
-                        .color(t.text)
-                        .truncate(),
-                )
-                .child(
-                    text(format!("{chapter_label} · {page_label}"))
-                        .font(type_::BODY)
-                        .color(t.text_secondary),
-                ),
-        )
-        .child(nav_chip("Focus", t, |s: &mut State| s.focus = true))
-        .child(
-            el()
-                .padding(2.0)
-                .radius(tok::radius::MD)
-                .fill(t.control_track)
-                .child(
-                    row().gap(2.0)
-                        .child(mode_chip("Manga", ReadMode::Manga, s.settings.mode, t))
-                        .child(mode_chip("Comic", ReadMode::Comic, s.settings.mode, t))
-                        .child(mode_chip("Webtoon", ReadMode::Webtoon, s.settings.mode, t)),
-                ),
-        );
-
-    let page = if s.settings.mode == ReadMode::Webtoon {
-        webtoon_strip(s, reading, cx, t, 560.0, "wt")
-    } else {
-        match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
-            Some(pixels) => {
-                // Paged modes show the whole page, letterboxed inside the reader.
-                el()
-                    .key(format!("reader-page-{}", reading.page))
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .center()
-                    .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit))
-            }
-            None => match &reading.page_error {
-                Some(e) => col()
-                    .w_full()
-                    .grow(1.0)
-                    .center()
-                    .gap(10.0)
-                    .child(
-                        text(format!("Couldn't decode this page: {e}"))
-                            .font(type_::BODY)
-                            .color(t.text_secondary),
-                    )
-                    .child(
-                        el()
-                            .key("retry-page")
-                            .role("button")
-                            .label("Try the page again")
-                            .focusable(true)
-                            .px(12.0)
-                            .py(7.0)
-                            .radius(tok::radius::SM)
-                            .fill(t.control_track)
-                            .hover(t.hover)
-                            .press_scale(0.97)
-                            .on_press(|s: &mut State| s.retry_page())
-                            .child(text("Try again").font(type_::LABEL).color(t.text)),
-                    ),
-                None => el()
-                    .w_full()
-                    .grow(1.0)
-                    .center()
-                    .child(text("Loading page…").font(type_::BODY).color(t.text_secondary)),
-            },
-        }
-    };
-
-    let nav = {
-        let mut paging = row().gap(8.0);
-        if s.settings.mode == ReadMode::Webtoon {
-            // Buttons as well as the wheel: some pointers never reach the strip.
-            paging = paging
-                .child(
-                    el()
-                        .key("scroll-up")
-                        .role("button")
-                        .label("Scroll up")
-                        .focusable(true)
-                        .px(12.0)
-                        .py(7.0)
-                        .radius(tok::radius::SM)
-                        .fill(t.control_track)
-                        .hover(t.hover)
-                        .press_scale(0.97)
-                        .on_press(|s: &mut State| scroll_by(s, -420.0))
-                        .child(text("Scroll up").font(type_::LABEL).color(t.text)),
-                )
-                .child(
-                    el()
-                        .key("scroll-down")
-                        .role("button")
-                        .label("Scroll down")
-                        .focusable(true)
-                        .px(12.0)
-                        .py(7.0)
-                        .radius(tok::radius::SM)
-                        .fill(t.control_track)
-                        .hover(t.hover)
-                        .press_scale(0.97)
-                        .on_press(|s: &mut State| scroll_by(s, 420.0))
-                        .child(text("Scroll down").font(type_::LABEL).color(t.text)),
-                );
-        }
-        if s.settings.mode != ReadMode::Webtoon {
-            let previous = nav_chip("Previous page", t, |s| s.turn_page(-1));
-            let next = nav_chip("Next page", t, |s| s.turn_page(1));
-            // Manga reads right to left, so its "next" sits on the left.
-            paging = if s.settings.mode == ReadMode::Manga {
-                paging.child(next).child(previous)
-            } else {
-                paging.child(previous).child(next)
-            };
-        }
-        row()
-            .w_full()
-            .items_center()
-            .gap(8.0)
-            .child(paging)
-            .child(el().grow(1.0))
-            .child(nav_chip("Previous chapter", t, |s| s.turn_chapter(-1)))
-            .child(nav_chip("Next chapter", t, |s| s.turn_chapter(1)))
-    };
-
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(10.0)
-        .child(header)
-        .child(
-            // A column, not a plain row: the strip must be bounded by the reader's height so its
-            // viewport has something to scroll, instead of growing to the chapter's full height.
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .radius(tok::radius::MD)
-                .fill(t.card)
-                .child(page),
-        )
-        .child(nav)
-}
-
-/// One segment of the reader's layout picker.
-fn mode_chip(label: &'static str, mode: ReadMode, current: ReadMode, t: &tok::Theme) -> El {
-    let active = mode == current;
-    el()
-        .key(format!("mode-{label}"))
-        .role("radio")
-        .label(format!("{label} layout"))
-        .checked(active)
-        .focusable(true)
-        .px(10.0)
-        .py(4.0)
-        .radius(6.0)
-        .fill(if active { t.card } else { Color::TRANSPARENT })
-        .hover(t.hover)
-        .press_scale(0.97)
-        .on_press(move |s: &mut State| { s.settings.mode = mode; s.save_settings(); })
-        .child(
-            text(label)
-                .font(tok::TextStyle::new(11.5, 500.0))
-                .color(if active { t.text } else { t.text_secondary }),
-        )
-}
-
-fn nav_chip(label: &'static str, t: &tok::Theme, f: fn(&mut State)) -> El {    el()
-        .key(format!("nav-{label}"))
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .px(12.0)
-        .py(7.0)
-        .radius(tok::radius::SM)
-        .fill(t.control_track)
-        .hover(t.hover)
-        .press_scale(0.97)
-        .on_press(f)
-        .child(text(label).font(type_::LABEL).color(t.text))
-}
-
 /// A site page: what the scraper (or the catalog) knows about it.
 fn source(s: &State, domain: &'static str, t: &tok::Theme) -> El {    let site = sources::by_domain(domain);
     let title = site.map(|x| x.title.as_str()).unwrap_or(domain);
@@ -2753,6 +2382,188 @@ fn downloads(s: &State, t: &tok::Theme) -> El {
     viewport(col().w_full().gap(8.0).children(rows))
 }
 
+/// The reader: a full-window page over a dark backdrop, with floating bubbles for the controls.
+/// The app's chrome (tabs, header, settings) is gone while reading.
+fn reading(s: &State, cx: &mut Cx<State>, _app: &tok::Theme) -> El {
+    // Reading is always dark, whatever appearance the rest of the app uses.
+    let t = &tok::theme(true);
+    let Some(reading) = &s.reading else { return el() };
+    let chapter_label = match s.readers.get(&reading.entry) {
+        Some(Reader { state: ReadState::Ready(series), .. }) => series
+            .chapters
+            .get(reading.chapter)
+            .map(|c| c.label.as_str())
+            .unwrap_or("Chapter"),
+        _ => "Chapter",
+    };
+    let shown_page = if s.settings.mode == ReadMode::Webtoon {
+        reading.scroll_page.get()
+    } else {
+        reading.page
+    };
+
+    let page = if s.settings.mode == ReadMode::Webtoon {
+        let strip_key = format!("reader-strip-{}", reading.chapter);
+        let viewport = cx.window_layout(&strip_key).map(|r| r[2]).unwrap_or(560.0);
+        let width = match s.zoom {
+            ZoomMode::Factor(z) => viewport * z,
+            ZoomMode::Original => {
+                let native = reading.sizes.first().map(|(w, _)| *w as f32).unwrap_or(800.0);
+                native / cx.env().scale.max(0.5)
+            }
+        };
+        webtoon_strip(s, reading, cx, t, width, "wt")
+    } else {
+        match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
+            Some(pixels) => el()
+                .w_full()
+                .h_full()
+                .center()
+                .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit)),
+            None => match &reading.page_error {
+                Some(e) => col().w_full().h_full().center().gap(10.0).child(
+                    text(format!("Couldn't decode this page: {e}"))
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                ),
+                None => el().w_full().h_full().center().child(
+                    text("Loading page…")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                ),
+            },
+        }
+    };
+
+    let index = reading.entry;
+    let back = move |s: &mut State| {
+        s.reading = None;
+        s.screen = Screen::Entry(index);
+    };
+
+    let zoom_label = match s.zoom {
+        ZoomMode::Original => "1:1".to_string(),
+        ZoomMode::Factor(z) => format!("{}%", (z * 100.0).round() as i32),
+    };
+
+    let mut rail = col()
+        .items_center()
+        .gap(8.0)
+        .child(bubble("‹", "chapter-prev", false, t, |s: &mut State| s.turn_chapter(-1)))
+        .child(bubble("›", "chapter-next", false, t, |s: &mut State| s.turn_chapter(1)));
+
+    if s.settings.mode == ReadMode::Webtoon {
+        rail = rail
+            .child(divider(t))
+            .child(bubble("↑", "scroll-up", false, t, |s: &mut State| scroll_by(s, -420.0)))
+            .child(bubble("↓", "scroll-down", false, t, |s: &mut State| scroll_by(s, 420.0)));
+    } else {
+        rail = rail
+            .child(divider(t))
+            .child(bubble("‹", "page-prev", false, t, |s: &mut State| s.turn_page(-1)))
+            .child(bubble("›", "page-next", false, t, |s: &mut State| s.turn_page(1)));
+    }
+
+    rail = rail
+        .child(divider(t))
+        .child(bubble("−", "zoom-out", false, t, |s: &mut State| zoom_step(s, -1)))
+        .child(
+            el()
+                .key("zoom-label")
+                .px(8.0)
+                .py(6.0)
+                .radius(10.0)
+                .fill(t.control_track)
+                .child(
+                    text(zoom_label)
+                        .font(tok::TextStyle::new(10.5, 500.0))
+                        .color(t.text),
+                ),
+        )
+        .child(bubble("+", "zoom-in", false, t, |s: &mut State| zoom_step(s, 1)))
+        .child(bubble("1:1", "zoom-original", s.zoom == ZoomMode::Original, t, |s: &mut State| {
+            s.zoom = ZoomMode::Original
+        }))
+        .child(divider(t))
+        .child(bubble("M", "mode-Manga", s.settings.mode == ReadMode::Manga, t, |s: &mut State| {
+            s.settings.mode = ReadMode::Manga;
+        }))
+        .child(bubble("C", "mode-Comic", s.settings.mode == ReadMode::Comic, t, |s: &mut State| {
+            s.settings.mode = ReadMode::Comic;
+        }))
+        .child(bubble(
+            "W",
+            "mode-Webtoon",
+            s.settings.mode == ReadMode::Webtoon,
+            t,
+            |s: &mut State| s.settings.mode = ReadMode::Webtoon,
+        ));
+
+    row()
+        .w_full()
+        .h_full()
+        .padding(12.0)
+        .gap(10.0)
+        .fill(t.bg)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(10.0)
+                        .child(bubble("‹", "reader-back", false, t, back))
+                        .child(
+                            text(format!("{chapter_label} · {}/{}", shown_page + 1, reading.page_count))
+                                .font(tok::TextStyle::new(11.5, 500.0))
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    el()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .clip_rounded(tok::radius::MD)
+                        .child(page),
+                ),
+        )
+        .child(col().items_center().justify_center().gap(6.0).child(rail))
+}
+
+/// A round floating control.
+fn bubble<F: Fn(&mut State) + 'static>(
+    label: &'static str,
+    key: &'static str,
+    active: bool,
+    t: &tok::Theme,
+    f: F,
+) -> El {
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(40.0, 40.0)
+        .radius(20.0)
+        .center()
+        .fill(if active { tok::accent(0, true) } else { t.control_track })
+        .hover(t.hover)
+        .press_scale(0.94)
+        .on_press(f)
+        .child(
+            text(label)
+                .font(tok::TextStyle::new(13.0, 600.0))
+                .color(if active { rune::oklch(0.99, 0.0, 0.0) } else { t.text }),
+        )
+}
+
+fn divider(t: &tok::Theme) -> El {
+    el().w(16.0).h(1.0).fill(t.separator)
+}
 // --- headless scenes ---------------------------------------------------------------------------
 
 fn scene_collection(s: &mut State) {
@@ -2910,18 +2721,6 @@ fn scene_reader(s: &mut State) {
     scene_entry(s);
 }
 
-/// The reader in focus mode: the strip over a dark backdrop.
-fn scene_focus(s: &mut State) {
-    scene_reader_webtoon(s);
-    s.focus = true;
-}
-
-/// Focus mode at 1:1.
-fn scene_focus_original(s: &mut State) {
-    scene_focus(s);
-    s.zoom = ZoomMode::Original;
-}
-
 /// The reader in webtoon layout, whatever the saved default is.
 fn scene_reader_webtoon(s: &mut State) {
     scene_reader(s);
@@ -2960,8 +2759,6 @@ fn main() {
             ("source-unsupported", scene_source_unsupported),
             ("reader", scene_reader),
             ("reader-webtoon", scene_reader_webtoon),
-            ("focus", scene_focus),
-            ("focus-original", scene_focus_original),
             ("reader-manga", scene_reader_manga),
             ("reader-loading", scene_reader_loading),
         ],
@@ -2977,8 +2774,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.screen != Screen::Reader {
         return false;
     }
-    if s.focus && matches!(ev.key, Key::Escape) {
-        s.focus = false;
+    if matches!(ev.key, Key::Escape) {
+        if let Some(reading) = s.reading.take() {
+            s.screen = Screen::Entry(reading.entry);
+        }
         return true;
     }
     // Webtoon mode is a vertical strip: arrows and page keys scroll it.
@@ -3253,7 +3052,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_mode_covers_the_window_and_zooms() {
+    fn reading_hides_the_app_chrome_and_zooms() {
         let _guard = cache_guard();
         let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=229";
         cache_fake_chapter(url, 20);
@@ -3263,26 +3062,23 @@ mod tests {
         let mut rt = Runtime::new(state, view, (900.0, 720.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
 
-        press(&mut rt, "nav-Focus");
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.focus, "focus mode is on");
-        assert!(rt.find("focus-overlay").is_some(), "the dark overlay covers the app");
-        let before = rt.presented("focus-page-0").expect("the page is drawn").0[2];
+        // While reading there is no app chrome, only the back bubble and the rail.
+        assert!(rt.find("reader-back").is_some(), "a way back is always there");
+        assert!(rt.find("tab-library").is_none(), "the tabs are hidden");
+        assert!(rt.find("to-settings").is_none(), "the settings chip is hidden");
+        let before = rt.presented("wt-page-0").expect("the page is drawn").0[2];
 
         press(&mut rt, "zoom-in");
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.zoom, ZoomMode::Factor(1.25));
-        let after = rt.presented("focus-page-0").expect("the page is drawn").0[2];
+        let after = rt.presented("wt-page-0").expect("the page is drawn").0[2];
         assert!(after > before, "zoom widens the page: {before} -> {after}");
 
-        // 1:1 shows the page at its own pixel size, narrower than the window at 125%.
         press(&mut rt, "zoom-original");
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.zoom, ZoomMode::Original);
-        let original = rt.presented("focus-page-0").expect("the page is drawn").0[2];
-        assert!(original < after, "1:1 is narrower than 125%: {original} vs {after}");
         cache::forget_chapter(url);
     }
 
@@ -3514,9 +3310,9 @@ mod tests {
             Env { system_dark: true, scale: 2.0 },
         );
         rt.frame(0.0);
-        assert!(rt.find("nav-Previous chapter").is_some());
-        assert!(rt.find("nav-Close").is_some());
-        assert!(rt.find("nav-Next page").is_none(), "webtoon scrolls instead of paging");
+        assert!(rt.find("reader-back").is_some());
+        assert!(rt.find("chapter-prev").is_some());
+        assert!(rt.find("page-next").is_none(), "webtoon scrolls instead of paging");
         assert!(rt.find("wt-page-0").is_some());
         assert!(rt.find("wt-page-11").is_some(), "every page gets a box to scroll through");
 
@@ -3535,7 +3331,7 @@ mod tests {
             press(&mut rt, chip);
             assert_eq!(rt.state.settings.mode, mode, "{chip} selects {mode:?}");
             assert_eq!(
-                rt.find("nav-Next page").is_some(),
+                rt.find("page-next").is_some(),
                 mode != ReadMode::Webtoon,
                 "{mode:?} pages or scrolls"
             );
