@@ -157,13 +157,30 @@ struct Reading {
     queued: HashSet<usize>,
     /// Pages that failed to decode, so they aren't requested again on every frame.
     failed: HashSet<usize>,
-    /// The page drawn most recently, which stands in for the scroll position: memory is kept
-    /// around it, and a page on screen is never released.
-    focus: usize,
     /// Set when the current page failed to decode, so the reader never sits on Loading forever.
     page_error: Option<String>,
     /// Pages queued for the sequential preload worker.
     preload: Option<std::sync::mpsc::Sender<(usize, Pixels)>>,
+    /// The page at the top of the viewport, from the layout each build: the scroll position.
+    scroll_page: std::cell::Cell<usize>,
+    /// The page the view last queued around, so a build only queues when the scroll crosses one.
+    requested_from: std::cell::Cell<usize>,
+}
+
+impl Reading {
+    /// Asks the worker for a page, from the view (which only has `&State`).
+    fn request(&self, page: usize) {
+        if page >= self.page_count || self.failed.contains(&page) {
+            return;
+        }
+        let Some(pixels) = self.pixels.get(&page) else { return };
+        if pixels.size().0 > 0 {
+            return;
+        }
+        if let Some(sender) = &self.preload {
+            let _ = sender.send((page, pixels.clone()));
+        }
+    }
 }
 
 /// Which screen is showing.
@@ -368,12 +385,17 @@ impl State {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let page = if self.settings.mode == ReadMode::Webtoon {
+            reading.scroll_page.get()
+        } else {
+            reading.page
+        };
         let record = Progress {
             title: entry.title.to_string(),
             host: entry.source.host.to_string(),
             chapter: reading.chapter,
             label: chapter.label.clone(),
-            page: reading.page,
+            page,
             page_count: reading.page_count,
             updated,
         };
@@ -502,9 +524,10 @@ impl State {
             pixels,
             queued: HashSet::new(),
             failed: HashSet::new(),
-            focus: 0,
             page_error: None,
             preload: Some(preload),
+            scroll_page: std::cell::Cell::new(0),
+            requested_from: std::cell::Cell::new(usize::MAX),
         });
         self.screen = Screen::Reader;
         self.ensure_page();
@@ -549,11 +572,15 @@ impl State {
         reading.queued.remove(&page);
         reading.failed.remove(&page);
 
-        // The window follows what is drawn (webtoon) or the turned page (paged). Only pages
-        // *behind* the window are released: pages ahead are preloaded and may already be on
-        // screen, and blanking those is what made every one of them reload in a loop.
-        let focus = reading.focus.max(reading.page);
-        let from = focus.saturating_sub(15);
+        // Only pages more than 15 above the page at the top of the viewport are released.
+        // Pages at or below it are on screen or ahead, and blanking those is what made them
+        // reload in a loop.
+        let pos = if self.settings.mode == ReadMode::Webtoon {
+            reading.scroll_page.get()
+        } else {
+            reading.page
+        };
+        let from = pos.saturating_sub(15);
         for (index, pixels) in reading.pixels.iter_mut() {
             if *index < from && pixels.size().0 > 0 {
                 // Off screen and far behind: blank it. Scrolling back queues it again.
@@ -569,13 +596,6 @@ impl State {
         reading.failed.insert(page);
         if reading.page == page {
             reading.page_error = Some(error);
-        }
-    }
-
-    /// Records which page the scroll is on, so pages on screen are never released.
-    fn note_drawn(&mut self, page: usize) {
-        if let Some(reading) = self.reading.as_mut() {
-            reading.focus = page;
         }
     }
 
@@ -914,7 +934,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Settings => settings(s, &t),
         Screen::Entry(i) => entry(s, i, dark, &t),
         Screen::Source(d) => source(s, d, &t),
-        Screen::Reader => reading(s, &t),
+        Screen::Reader => reading(s, cx, &t),
     };
 
     col()
@@ -1571,8 +1591,46 @@ fn chapter_row(
 /// Webtoon layout: every page of the chapter, stacked, scrolling continuously. Each page is a box
 /// of its real proportions holding a placeholder until its image is decoded, so the scroll length
 /// is right before anything loads and you can see what's still coming.
-fn webtoon_strip(reading: &Reading, t: &tok::Theme) -> El {
+/// Which page sits at the top of the strip when it is scrolled by `offset` points.
+fn page_at_offset(sizes: &[(u32, u32)], offset: f32, width: f32) -> usize {
+    let mut y = 0.0f32;
+    for (index, (w, h)) in sizes.iter().enumerate() {
+        let (w, h) = if *w == 0 || *h == 0 { (800, 1200) } else { (*w, *h) };
+        let height = width * h as f32 / w as f32;
+        if offset < y + height {
+            return index;
+        }
+        y += height;
+    }
+    sizes.len().saturating_sub(1)
+}
+
+fn webtoon_strip(reading: &Reading, cx: &mut Cx<State>, t: &tok::Theme) -> El {
     const WIDTH: f32 = 560.0;
+    const AHEAD: usize = 8;
+
+    // The scroll offset comes from the layout, not from a draw handler: the content column is
+    // laid out after scrolling, the viewport box stays put, and the difference is the offset.
+    let strip_key = format!("reader-strip-{}", reading.chapter);
+    let content_key = format!("wt-content-{}", reading.chapter);
+    let visible = cx
+        .window_layout(&strip_key)
+        .zip(cx.window_layout(&content_key))
+        .map(|(viewport, content)| {
+            page_at_offset(&reading.sizes, (viewport[1] - content[1]).max(0.0), WIDTH)
+        })
+        .unwrap_or(0);
+    reading.scroll_page.set(visible);
+
+    // Crossing into another page queues it and the pages after it.
+    if reading.requested_from.get() != visible {
+        reading.requested_from.set(visible);
+        let last = (visible + AHEAD).min(reading.page_count.saturating_sub(1));
+        for page in visible.saturating_sub(1)..=last {
+            reading.request(page);
+        }
+    }
+
     let pages = (0..reading.page_count).map(|i| {
         let (w, h) = reading.sizes.get(i).copied().unwrap_or((800, 1200));
         let (w, h) = if w == 0 || h == 0 { (800, 1200) } else { (w, h) };
@@ -1605,25 +1663,27 @@ fn webtoon_strip(reading: &Reading, t: &tok::Theme) -> El {
                     .pixels_fit(pixels, SurfaceFit::Fit),
             );
         }
-        cell.on_drawn_layout_tx(move |s: &mut State, _rect: [f32; 4], tx: &mut Tx| {
-            // Scrolling brings pages into view; ask for the ones being drawn.
-            s.note_drawn(i);
-            s.want_page(i);
-            tx.live_only();
-        })
+        cell
     });
 
     el()
-        .key(format!("reader-strip-{}", reading.chapter))
+        .key(strip_key)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().items_center().gap(2.0).children(pages))
+        .child(
+            col()
+                .key(content_key)
+                .w_full()
+                .items_center()
+                .gap(2.0)
+                .children(pages),
+        )
 }
 
 /// The reader: one page at a time, decoded from the local cache.
-fn reading(s: &State, t: &tok::Theme) -> El {
+fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
     let Some(reading) = &s.reading else { return el() };
     let entry = &s.entries[reading.entry];
     let series = match s.readers.get(&reading.entry) {
@@ -1634,11 +1694,12 @@ fn reading(s: &State, t: &tok::Theme) -> El {
         .and_then(|x| x.chapters.get(reading.chapter))
         .map(|c| c.label.as_str())
         .unwrap_or("Chapter");
-    let page_label = if s.settings.mode == ReadMode::Webtoon {
-        format!("{} pages", reading.page_count)
+    let shown_page = if s.settings.mode == ReadMode::Webtoon {
+        reading.scroll_page.get()
     } else {
-        format!("page {} / {}", reading.page + 1, reading.page_count)
+        reading.page
     };
+    let page_label = format!("page {} / {}", shown_page + 1, reading.page_count);
 
     let header = row()
         .w_full()
@@ -1679,7 +1740,7 @@ fn reading(s: &State, t: &tok::Theme) -> El {
         );
 
     let page = if s.settings.mode == ReadMode::Webtoon {
-        webtoon_strip(reading, t)
+        webtoon_strip(reading, cx, t)
     } else {
         match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
             Some(pixels) => {
@@ -2565,9 +2626,10 @@ fn scene_reader(s: &mut State) {
                     pixels,
                     queued: HashSet::new(),
                     failed: HashSet::new(),
-                    focus: 0,
                     page_error: None,
                     preload: None,
+                    scroll_page: std::cell::Cell::new(0),
+                    requested_from: std::cell::Cell::new(usize::MAX),
                 });
                 s.screen = Screen::Reader;
                 return;
@@ -2859,38 +2921,63 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_never_evicts_pages_on_screen() {
+    fn the_scroll_position_maps_to_a_page() {
+        let sizes = [(800u32, 1000u32); 3]; // 560 * 1000 / 800 = 700 pt per page
+        assert_eq!(page_at_offset(&sizes, 0.0, 560.0), 0);
+        assert_eq!(page_at_offset(&sizes, 699.0, 560.0), 0);
+        assert_eq!(page_at_offset(&sizes, 700.0, 560.0), 1);
+        assert_eq!(page_at_offset(&sizes, 1500.0, 560.0), 2);
+        assert_eq!(page_at_offset(&sizes, 99_999.0, 560.0), 2, "past the end stays on the last page");
+    }
+
+    #[test]
+    fn the_viewport_page_survives_decoding_around_it() {
         let _guard = cache_guard();
         let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=232";
         cache_fake_chapter(url, 30);
         let mut state = State::new(None);
         scene_entry(&mut state);
         state.open_chapter(1, 0);
-        // Pretend everything decoded, then replay a scroll with the worker's completions.
+        // Scrolled to page 20, everything decoded.
         if let Some(reading) = state.reading.as_mut() {
+            reading.scroll_page.set(20);
             for pixels in reading.pixels.values() {
                 pixels.set(1, 1, vec![10, 20, 30, 255]);
             }
         }
-        for i in 0..30 {
-            state.note_drawn(i);
-            state.want_page(i);
-            state.page_ready(i);
+        for page in 0..30 {
+            state.page_ready(page);
         }
-
         let reading = state.reading.as_ref().expect("reading");
-        let focus = reading.focus;
-        let from = focus.saturating_sub(15);
-        for i in from..=focus {
+        for i in 5..30 {
             assert!(
                 reading.pixels[&i].size().0 > 0,
-                "page {i} is on screen (focus {focus}) and must stay decoded"
+                "page {i} is at or below the viewport and must stay decoded"
             );
         }
-        assert_eq!(reading.pixels[&0].size().0, 0, "page 0 is far behind and released");
+        assert_eq!(reading.pixels[&0].size().0, 0, "pages far above are released");
         cache::forget_chapter(url);
     }
 
+    #[test]
+    fn a_rendered_strip_requests_its_first_pages() {
+        let _guard = cache_guard();
+        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=229";
+        cache_fake_chapter(url, 20);
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_chapter(1, 3);
+        let mut rt = Runtime::new(state, view, (900.0, 720.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        let reading = rt.state.reading.as_ref().expect("reading");
+        assert_eq!(reading.scroll_page.get(), 0, "opens at the top of the strip");
+        assert!(
+            reading.queued.iter().filter(|p| **p <= 8).count() >= 8,
+            "the first screenful is queued: {:?}",
+            reading.queued
+        );
+        cache::forget_chapter(url);
+    }
     /// End to end against the live site: search → series page → chapters → cover, then cache.
     #[test]
     #[ignore]
