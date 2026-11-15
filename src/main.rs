@@ -1691,7 +1691,7 @@ fn webtoon_strip(
         .iter()
         .map(|(w, h)| {
             let (w, h) = if *w == 0 || *h == 0 { (800, 1200) } else { (*w, *h) };
-            width * h as f32 / w as f32 + 2.0
+            width * h as f32 / w as f32
         })
         .sum();
     let viewport_h = cx.window_layout(&strip_key).map(|r| r[3]).unwrap_or(480.0);
@@ -1760,7 +1760,6 @@ fn webtoon_strip(
                 .key(content_key)
                 .w_full()
                 .items_center()
-                .gap(2.0)
                 .absolute(0.0, -offset)
                 .children(pages),
         )
