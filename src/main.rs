@@ -130,6 +130,17 @@ struct Downloads {
     error: Option<String>,
 }
 
+/// Focus-mode zoom: a fraction of the window width, or 1:1 with the image's pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZoomMode {
+    Factor(f32),
+    /// One image pixel per device pixel, for full detail.
+    Original,
+}
+
+/// The stops the zoom buttons move through, 10% to 300%.
+const ZOOM_STOPS: [f32; 9] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
 /// How the reader lays a chapter out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ReadMode {
@@ -281,8 +292,8 @@ struct State {
     scroll_max: std::cell::Cell<f32>,
     /// Focus mode: the page over a dark backdrop, with nothing else showing.
     focus: bool,
-    /// Reading zoom in focus mode.
-    zoom: f32,
+    /// Reading zoom in focus mode: a fraction of the window, or the image's own pixel size.
+    zoom: ZoomMode,
     /// The app handle, for waking the UI from a scrape. `None` in headless tests.
     handle: Option<AppHandle<State>>,
 }
@@ -369,7 +380,7 @@ impl State {
             scroll_frac: std::cell::Cell::new(0.0),
             scroll_max: std::cell::Cell::new(0.0),
             focus: false,
-            zoom: 1.0,
+            zoom: ZoomMode::Factor(1.0),
             handle,
         }
     }
@@ -981,6 +992,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     base
 }
 
+/// Moves the zoom to the next or previous stop (10% to 300%). From 1:1, a step lands on 100%.
+fn zoom_step(s: &mut State, dir: i32) {
+    let current = match s.zoom {
+        ZoomMode::Original => 1.0,
+        ZoomMode::Factor(z) => z,
+    };
+    // The stop nearest the current factor, then one step from there.
+    let nearest = ZOOM_STOPS
+        .iter()
+        .enumerate()
+        .min_by(|a, b| {
+            (a.1 - current)
+                .abs()
+                .partial_cmp(&(b.1 - current).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(4);
+    let next = (nearest as i32 + dir).clamp(0, ZOOM_STOPS.len() as i32 - 1) as usize;
+    s.zoom = ZoomMode::Factor(ZOOM_STOPS[next]);
+}
+
 /// The focused reader: nothing but the page, a thin toolbar, and zoom.
 fn focus_reader(s: &State, cx: &mut Cx<State>, _app_theme: &tok::Theme) -> El {
     // The backdrop is always dark, so the toolbar uses dark tokens whatever the app pins.
@@ -1029,6 +1062,10 @@ fn focus_reader(s: &State, cx: &mut Cx<State>, _app_theme: &tok::Theme) -> El {
         );
 
     let toolbar = if s.settings.mode == ReadMode::Webtoon {
+        let label = match s.zoom {
+            ZoomMode::Original => "1:1".to_string(),
+            ZoomMode::Factor(z) => format!("{}%", (z * 100.0).round() as i32),
+        };
         toolbar.child(
             el()
                 .padding(2.0)
@@ -1037,17 +1074,24 @@ fn focus_reader(s: &State, cx: &mut Cx<State>, _app_theme: &tok::Theme) -> El {
                 .child(
                     row().gap(2.0)
                         .child(choice_chip("−", "zoom-out".into(), false, t, |s: &mut State| {
-                            s.zoom = (s.zoom - 0.25).max(0.5);
+                            zoom_step(s, -1);
                         }))
                         .child(
-                            text(format!("{}%", (s.zoom * 100.0).round() as i32))
+                            text(label)
                                 .font(type_::LABEL)
                                 .color(t.text_secondary)
                                 .px(6.0),
                         )
                         .child(choice_chip("+", "zoom-in".into(), false, t, |s: &mut State| {
-                            s.zoom = (s.zoom + 0.25).min(3.0);
-                        })),
+                            zoom_step(s, 1);
+                        }))
+                        .child(choice_chip(
+                            "1:1",
+                            "zoom-original".into(),
+                            s.zoom == ZoomMode::Original,
+                            t,
+                            |s: &mut State| s.zoom = ZoomMode::Original,
+                        )),
                 ),
         )
     } else {
@@ -1057,7 +1101,15 @@ fn focus_reader(s: &State, cx: &mut Cx<State>, _app_theme: &tok::Theme) -> El {
     let body = if s.settings.mode == ReadMode::Webtoon {
         let strip_key = format!("focus-strip-{}", reading.chapter);
         let viewport = cx.window_layout(&strip_key).map(|r| r[2]).unwrap_or(860.0);
-        webtoon_strip(s, reading, cx, t, viewport * s.zoom, "focus")
+        let width = match s.zoom {
+            ZoomMode::Factor(z) => viewport * z,
+            ZoomMode::Original => {
+                // One image pixel per device pixel.
+                let native = reading.sizes.first().map(|(w, _)| *w as f32).unwrap_or(800.0);
+                native / cx.env().scale.max(0.5)
+            }
+        };
+        webtoon_strip(s, reading, cx, t, width, "focus")
     } else {
         match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
             Some(pixels) => el()
@@ -2864,6 +2916,12 @@ fn scene_focus(s: &mut State) {
     s.focus = true;
 }
 
+/// Focus mode at 1:1.
+fn scene_focus_original(s: &mut State) {
+    scene_focus(s);
+    s.zoom = ZoomMode::Original;
+}
+
 /// The reader in webtoon layout, whatever the saved default is.
 fn scene_reader_webtoon(s: &mut State) {
     scene_reader(s);
@@ -2903,6 +2961,7 @@ fn main() {
             ("reader", scene_reader),
             ("reader-webtoon", scene_reader_webtoon),
             ("focus", scene_focus),
+            ("focus-original", scene_focus_original),
             ("reader-manga", scene_reader_manga),
             ("reader-loading", scene_reader_loading),
         ],
@@ -3213,9 +3272,17 @@ mod tests {
         press(&mut rt, "zoom-in");
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.zoom, 1.25);
+        assert_eq!(rt.state.zoom, ZoomMode::Factor(1.25));
         let after = rt.presented("focus-page-0").expect("the page is drawn").0[2];
         assert!(after > before, "zoom widens the page: {before} -> {after}");
+
+        // 1:1 shows the page at its own pixel size, narrower than the window at 125%.
+        press(&mut rt, "zoom-original");
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.zoom, ZoomMode::Original);
+        let original = rt.presented("focus-page-0").expect("the page is drawn").0[2];
+        assert!(original < after, "1:1 is narrower than 125%: {original} vs {after}");
         cache::forget_chapter(url);
     }
 

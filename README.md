@@ -76,6 +76,11 @@ keys move an offset (clamped to the content), and the page at that offset is wha
 eight pages, decoded one at a time. Pages more than fifteen behind are released. Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
 closes the reader. Rows still offer **Open** for the browser, and **Refresh** re-reads the site.
 
+**Focus** covers the window with a near-black backdrop and leaves only a thin toolbar: chapter, page
+count, zoom and **Exit focus** (`Escape` also leaves it). Zoom steps through fixed stops from 10% to
+300%, and **1:1** shows the page at its own pixel size for full detail. The scroll position is kept as
+a fraction of the strip, so zooming in or out holds your place.
+
 **Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog, in two
 display forms: a **List** of rows, or **Icons** — a grid of badges with the name underneath.
 Pressing a site opens its page:
