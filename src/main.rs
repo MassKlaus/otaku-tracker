@@ -155,6 +155,11 @@ struct Reading {
     pixels: HashMap<usize, Pixels>,
     /// Pages already handed to the sequential worker.
     queued: HashSet<usize>,
+    /// Pages that failed to decode, so they aren't requested again on every frame.
+    failed: HashSet<usize>,
+    /// The page drawn most recently, which stands in for the scroll position: memory is kept
+    /// around it, and a page on screen is never released.
+    focus: usize,
     /// Set when the current page failed to decode, so the reader never sits on Loading forever.
     page_error: Option<String>,
     /// Pages queued for the sequential preload worker.
@@ -310,8 +315,13 @@ impl State {
             }
         }
 
-        let settings: Settings = cache::load_json("settings", "app").unwrap_or_default();
-        let mut progress: Vec<Progress> = cache::load_all("progress");
+        // Headless runs (tests, snapshots) start from defaults: persisted state belongs to the app.
+        let settings: Settings = if handle.is_some() {
+            cache::load_json("settings", "app").unwrap_or_default()
+        } else {
+            Settings::default()
+        };
+        let mut progress: Vec<Progress> = if handle.is_some() { cache::load_all("progress") } else { Vec::new() };
         progress.sort_by(|a, b| b.updated.cmp(&a.updated));
         let downloaded = cache::downloaded_chapters();
 
@@ -335,6 +345,9 @@ impl State {
 
     /// Stores the defaults and writes them to the cache folder.
     fn save_settings(&self) {
+        if self.handle.is_none() {
+            return;
+        }
         cache::save_json("settings", "app", &self.settings);
     }
 
@@ -488,6 +501,8 @@ impl State {
             sizes,
             pixels,
             queued: HashSet::new(),
+            failed: HashSet::new(),
+            focus: 0,
             page_error: None,
             preload: Some(preload),
         });
@@ -496,10 +511,13 @@ impl State {
         self.record_progress();
     }
 
-    /// Queues one page for the worker unless it's already decoded or queued.
+    /// Queues one page for the worker unless it's already decoded, queued or failed.
     fn want_page(&mut self, page: usize) {
         let Some(reading) = &mut self.reading else { return };
-        if page >= reading.page_count || reading.queued.contains(&page) {
+        if page >= reading.page_count
+            || reading.queued.contains(&page)
+            || reading.failed.contains(&page)
+        {
             return;
         }
         let Some(pixels) = reading.pixels.get(&page).cloned() else { return };
@@ -525,17 +543,20 @@ impl State {
         }
     }
 
-    /// A page finished decoding: release pages far behind so memory stays bounded.
+    /// A page finished decoding: release pages far from the scroll position, never on screen.
     fn page_ready(&mut self, page: usize) {
         let Some(reading) = &mut self.reading else { return };
         reading.queued.remove(&page);
-        if page < 10 {
-            return;
-        }
-        let limit = page - 10;
+        reading.failed.remove(&page);
+
+        // The window follows what is drawn (webtoon) or the turned page (paged). Only pages
+        // *behind* the window are released: pages ahead are preloaded and may already be on
+        // screen, and blanking those is what made every one of them reload in a loop.
+        let focus = reading.focus.max(reading.page);
+        let from = focus.saturating_sub(15);
         for (index, pixels) in reading.pixels.iter_mut() {
-            if *index < limit {
-                // Blank until it's scrolled back to, which queues it again.
+            if *index < from && pixels.size().0 > 0 {
+                // Off screen and far behind: blank it. Scrolling back queues it again.
                 *pixels = Pixels::new();
             }
         }
@@ -545,8 +566,16 @@ impl State {
     fn page_failed(&mut self, page: usize, error: String) {
         let Some(reading) = &mut self.reading else { return };
         reading.queued.remove(&page);
+        reading.failed.insert(page);
         if reading.page == page {
             reading.page_error = Some(error);
+        }
+    }
+
+    /// Records which page the scroll is on, so pages on screen are never released.
+    fn note_drawn(&mut self, page: usize) {
+        if let Some(reading) = self.reading.as_mut() {
+            reading.focus = page;
         }
     }
 
@@ -1561,7 +1590,7 @@ fn webtoon_strip(reading: &Reading, t: &tok::Theme) -> El {
                     .color(t.text_secondary),
             )
             .child(
-                text("loading…")
+                text(if reading.failed.contains(&i) { "couldn't load" } else { "loading…" })
                     .font(tok::TextStyle::new(11.5, 400.0))
                     .color(t.text_secondary),
             );
@@ -1578,6 +1607,7 @@ fn webtoon_strip(reading: &Reading, t: &tok::Theme) -> El {
         }
         cell.on_drawn_layout_tx(move |s: &mut State, _rect: [f32; 4], tx: &mut Tx| {
             // Scrolling brings pages into view; ask for the ones being drawn.
+            s.note_drawn(i);
             s.want_page(i);
             tx.live_only();
         })
@@ -2534,6 +2564,8 @@ fn scene_reader(s: &mut State) {
                     sizes: cached.pages.iter().map(|p| (p.w, p.h)).collect(),
                     pixels,
                     queued: HashSet::new(),
+                    failed: HashSet::new(),
+                    focus: 0,
                     page_error: None,
                     preload: None,
                 });
@@ -2613,6 +2645,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+    use std::sync::Mutex;
+
+    /// Tests that write the shared cache folder take turns.
+    static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn cache_guard() -> std::sync::MutexGuard<'static, ()> {
+        CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn runtime() -> Runtime<State> {
         let mut rt = Runtime::new(
@@ -2805,6 +2845,7 @@ mod tests {
 
     #[test]
     fn the_downloads_screen_lists_what_is_stored() {
+        let _guard = cache_guard();
         let url = "https://demonicscans.org/chaptered.php?manga=9&chapter=1";
         cache_fake_chapter(url, 2);
         let mut state = State::new(None);
@@ -2814,6 +2855,39 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find(&format!("download-{url}")).is_some());
         assert!(rt.find(&format!("delete-{url}")).is_some());
+        cache::forget_chapter(url);
+    }
+
+    #[test]
+    fn scrolling_never_evicts_pages_on_screen() {
+        let _guard = cache_guard();
+        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=232";
+        cache_fake_chapter(url, 30);
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_chapter(1, 0);
+        // Pretend everything decoded, then replay a scroll with the worker's completions.
+        if let Some(reading) = state.reading.as_mut() {
+            for pixels in reading.pixels.values() {
+                pixels.set(1, 1, vec![10, 20, 30, 255]);
+            }
+        }
+        for i in 0..30 {
+            state.note_drawn(i);
+            state.want_page(i);
+            state.page_ready(i);
+        }
+
+        let reading = state.reading.as_ref().expect("reading");
+        let focus = reading.focus;
+        let from = focus.saturating_sub(15);
+        for i in from..=focus {
+            assert!(
+                reading.pixels[&i].size().0 > 0,
+                "page {i} is on screen (focus {focus}) and must stay decoded"
+            );
+        }
+        assert_eq!(reading.pixels[&0].size().0, 0, "page 0 is far behind and released");
         cache::forget_chapter(url);
     }
 
@@ -2836,6 +2910,7 @@ mod tests {
     #[test]
     #[ignore]
     fn downloads_a_chapter_locally() {
+        let _guard = cache_guard();
         let title = "The Survival Story of the Sword King in Another World";
         let series = read_series("demonicscans.org", title, &Pixels::new()).expect("series reads");
         let chapter = series.chapters[0].clone();
@@ -2856,6 +2931,29 @@ mod tests {
         let bytes = cache::read_page(&chapter.url, &cached.pages[0].file).expect("page on disk");
         let (w, h, rgba) = scrape::rgba_from_bytes(&bytes).expect("page decodes");
         assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+
+    /// Live-ish: every page already in the cache must decode, or the reader loops on it.
+    #[test]
+    #[ignore]
+    fn every_cached_page_decodes() {
+        let chapters = cache::downloaded_chapters();
+        assert!(!chapters.is_empty(), "download something first");
+        for chapter in chapters {
+            for page in &chapter.pages {
+                let bytes = cache::read_page(&chapter.url, &page.file)
+                    .unwrap_or_else(|| panic!("{} missing on disk", page.file));
+                let decoded = scrape::rgba_from_bytes(&bytes);
+                assert!(
+                    decoded.is_ok(),
+                    "{} {} ({} KB) failed: {:?}",
+                    chapter.label,
+                    page.file,
+                    bytes.len() / 1024,
+                    decoded.err()
+                );
+            }
+        }
     }
 
     /// Live measurement of what one real page costs to decode and draw.
@@ -2881,7 +2979,9 @@ mod tests {
 
     /// The reader lays out a downloaded chapter without touching the network.
     #[test]
-    fn the_reader_shows_a_downloaded_chapter() {        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=232";
+    fn the_reader_shows_a_downloaded_chapter() {
+        let _guard = cache_guard();
+        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=232";
         cache::forget_chapter(url);
 
         let image = image::RgbaImage::from_pixel(40, 60, image::Rgba([20, 40, 80, 255]));
