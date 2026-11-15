@@ -1632,7 +1632,8 @@ fn wheel_reader(s: &mut State, e: WheelEvent, _tx: &mut Tx) -> bool {
     if s.settings.mode != ReadMode::Webtoon {
         return false;
     }
-    scroll_by(s, e.dy);
+    // Wheel deltas arrive positive when the wheel turns *up*; our offset grows downward.
+    scroll_by(s, -e.dy);
     true
 }
 
@@ -3095,6 +3096,16 @@ mod tests {
         assert_eq!(rt.state.reading.as_ref().unwrap().scroll_page.get(), 1);
         assert_eq!(rt.state.scroll_offset.get(), 840.0);
         cache::forget_chapter(url);
+    }
+
+    #[test]
+    fn scrolling_down_moves_the_content_up() {
+        let mut state = State::new(None);
+        state.scroll_max.set(1000.0);
+        scroll_by(&mut state, 420.0);
+        assert_eq!(state.scroll_offset.get(), 420.0, "a downward step grows the offset");
+        scroll_by(&mut state, -100.0);
+        assert_eq!(state.scroll_offset.get(), 320.0);
     }
 
     #[test]
