@@ -17,7 +17,8 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 
 use rune::tok::{self, type_};
 use rune::{
-    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx, col,
+    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx,
+    WheelEvent, col,
     el, row, text, text_input,
 };
 
@@ -273,6 +274,9 @@ struct State {
     progress: Vec<Progress>,
     /// Downloaded chapters, refreshed when the downloads screen opens.
     downloaded: Vec<cache::CachedChapter>,
+    /// The reader's vertical scroll offset in the webtoon strip, and how far it can go.
+    scroll_offset: std::cell::Cell<f32>,
+    scroll_max: std::cell::Cell<f32>,
     /// The app handle, for waking the UI from a scrape. `None` in headless tests.
     handle: Option<AppHandle<State>>,
 }
@@ -356,6 +360,8 @@ impl State {
             reading: None,
             progress,
             downloaded,
+            scroll_offset: std::cell::Cell::new(0.0),
+            scroll_max: std::cell::Cell::new(0.0),
             handle,
         }
     }
@@ -1605,7 +1611,25 @@ fn page_at_offset(sizes: &[(u32, u32)], offset: f32, width: f32) -> usize {
     sizes.len().saturating_sub(1)
 }
 
-fn webtoon_strip(reading: &Reading, cx: &mut Cx<State>, t: &tok::Theme) -> El {
+/// Where a wheel delta takes the strip, clamped to its ends.
+fn wheel_offset(current: f32, dy: f32, max: f32) -> f32 {
+    (current + dy).clamp(0.0, max.max(0.0))
+}
+
+/// Handles wheel deltas over the reader's page area and scrolls the webtoon strip.
+fn wheel_reader(s: &mut State, e: WheelEvent, tx: &mut Tx) -> bool {
+    let Some(reading) = &s.reading else { return false };
+    if s.settings.mode != ReadMode::Webtoon {
+        return false;
+    }
+    let key = format!("reader-strip-{}", reading.chapter);
+    let y = wheel_offset(s.scroll_offset.get(), e.dy, s.scroll_max.get());
+    s.scroll_offset.set(y);
+    tx.scroll_to_instant(key, 0.0, y);
+    true
+}
+
+fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Theme) -> El {
     const WIDTH: f32 = 560.0;
     const AHEAD: usize = 8;
 
@@ -1613,14 +1637,27 @@ fn webtoon_strip(reading: &Reading, cx: &mut Cx<State>, t: &tok::Theme) -> El {
     // laid out after scrolling, the viewport box stays put, and the difference is the offset.
     let strip_key = format!("reader-strip-{}", reading.chapter);
     let content_key = format!("wt-content-{}", reading.chapter);
-    let visible = cx
-        .window_layout(&strip_key)
-        .zip(cx.window_layout(&content_key))
+    let rects = cx.window_layout(&strip_key).zip(cx.window_layout(&content_key));
+    let visible = rects
         .map(|(viewport, content)| {
             page_at_offset(&reading.sizes, (viewport[1] - content[1]).max(0.0), WIDTH)
         })
         .unwrap_or(0);
     reading.scroll_page.set(visible);
+
+    // Bounds the wheel handler clamps against.
+    let total: f32 = reading
+        .sizes
+        .iter()
+        .map(|(w, h)| {
+            let (w, h) = if *w == 0 || *h == 0 { (800, 1200) } else { (*w, *h) };
+            WIDTH * h as f32 / w as f32 + 2.0
+        })
+        .sum();
+    if let Some((viewport, content)) = rects {
+        s.scroll_offset.set((viewport[1] - content[1]).max(0.0));
+        s.scroll_max.set((total - viewport[3]).max(0.0));
+    }
 
     // Crossing into another page queues it and the pages after it.
     if reading.requested_from.get() != visible {
@@ -1740,7 +1777,7 @@ fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
         );
 
     let page = if s.settings.mode == ReadMode::Webtoon {
-        webtoon_strip(reading, cx, t)
+        webtoon_strip(s, reading, cx, t)
     } else {
         match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
             Some(pixels) => {
@@ -1817,12 +1854,17 @@ fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
         .gap(10.0)
         .child(header)
         .child(
-            el()
+            // A column, not a plain row: the strip must be bounded by the reader's height so its
+            // viewport has something to scroll, instead of growing to the chapter's full height.
+            col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .radius(tok::radius::MD)
                 .fill(t.card)
+                // The whole page area takes the wheel, not just the strip: the pointer is
+                // usually over a page image, and this way padding counts too.
+                .on_wheel(wheel_reader)
                 .child(page),
         )
         .child(nav)
@@ -2639,6 +2681,12 @@ fn scene_reader(s: &mut State) {
     scene_entry(s);
 }
 
+/// The reader in webtoon layout, whatever the saved default is.
+fn scene_reader_webtoon(s: &mut State) {
+    scene_reader(s);
+    s.settings.mode = ReadMode::Webtoon;
+}
+
 /// The reader in manga layout: the whole page, right to left.
 fn scene_reader_manga(s: &mut State) {
     scene_reader(s);
@@ -2670,6 +2718,7 @@ fn main() {
             ("source", scene_source),
             ("source-unsupported", scene_source_unsupported),
             ("reader", scene_reader),
+            ("reader-webtoon", scene_reader_webtoon),
             ("reader-manga", scene_reader_manga),
             ("reader-loading", scene_reader_loading),
         ],
@@ -2684,6 +2733,25 @@ fn main() {
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.screen != Screen::Reader {
         return false;
+    }
+    // Webtoon mode is a vertical strip: arrows and page keys scroll it.
+    if s.settings.mode == ReadMode::Webtoon {
+        let step = match ev.key {
+            Key::Down => Some(120.0),
+            Key::Up => Some(-120.0),
+            Key::PageDown => Some(420.0),
+            Key::PageUp => Some(-420.0),
+            _ => None,
+        };
+        if let Some(step) = step {
+            if let Some(reading) = &s.reading {
+                let key = format!("reader-strip-{}", reading.chapter);
+                let y = wheel_offset(s.scroll_offset.get(), step, s.scroll_max.get());
+                s.scroll_offset.set(y);
+                _tx.scroll_to_instant(key, 0.0, y);
+                return true;
+            }
+        }
     }
     match ev.key {
         Key::Left => {
@@ -2920,6 +2988,33 @@ mod tests {
         cache::forget_chapter(url);
     }
 
+    #[test]
+    fn probe_plain_wheel() {
+        fn v(_: &(), _: &mut Cx<()>) -> El {
+            col().w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+                col().w_full().gap(4.0).children(
+                    (0..50).map(|i| el().key(format!("row-{i}")).h(40.0).w_full().fill(Color::BLACK)),
+                ),
+            )
+        }
+        let mut rt = Runtime::new((), v, (400.0, 400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let before = rt.presented("row-0").unwrap().0[1];
+        rt.pointer_move(200.0, 200.0);
+        rt.frame(1.0 / 60.0);
+        rt.wheel(200.0, 200.0, 300.0);
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        let after = rt.presented("row-0").unwrap().0[1];
+        eprintln!("row-0 y: {before} -> {after}");
+    }
+
+    #[test]
+    fn wheel_offsets_clamp_to_the_strip() {
+        assert_eq!(wheel_offset(0.0, 300.0, 1000.0), 300.0);
+        assert_eq!(wheel_offset(900.0, 300.0, 1000.0), 1000.0, "stops at the end");
+        assert_eq!(wheel_offset(100.0, -300.0, 1000.0), 0.0, "stops at the start");
+        assert_eq!(wheel_offset(0.0, -50.0, 0.0), 0.0, "a strip that fits doesn't move");
+    }
     #[test]
     fn the_scroll_position_maps_to_a_page() {
         let sizes = [(800u32, 1000u32); 3]; // 560 * 1000 / 800 = 700 pt per page
