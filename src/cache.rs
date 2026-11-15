@@ -9,6 +9,11 @@ use std::path::PathBuf;
 
 use crate::scrape::Series;
 
+/// How long a chapter fetched for reading stays usable before it is fetched again. Explicit
+/// downloads are kept until deleted and never expire.
+pub const READ_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
 fn dir() -> PathBuf {
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(base).join("otaku-tracker").join("cache");
@@ -17,6 +22,14 @@ fn dir() -> PathBuf {
         return PathBuf::from(home).join(".cache").join("otaku-tracker");
     }
     PathBuf::from(".cache").join("otaku-tracker")
+}
+
+/// Milliseconds since the epoch, for cache timestamps.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// FNV-1a, enough to name cache files.
@@ -154,7 +167,9 @@ pub fn downloaded_chapters() -> Vec<CachedChapter> {
         }
     }
     // Only what is actually complete: a manifest without its pages isn't a download.
-    out.retain(|c| !c.pages.is_empty() && c.pages.iter().all(|p| page_path(&c.url, &p.file).is_file()));
+    out.retain(|c| {
+        c.downloaded && !c.pages.is_empty() && c.pages.iter().all(|p| page_path(&c.url, &p.file).is_file())
+    });
     // Older manifests predate the series field; the cached series pages know it.
     let series: Vec<Series> = load_all("series");
     for chapter in &mut out {
@@ -196,6 +211,30 @@ pub struct CachedChapter {
     #[serde(default)]
     pub series: String,
     pub pages: Vec<ChapterPage>,
+    /// The page image URLs, in order, so a half-read chapter can resume without re-reading the
+    /// chapter page. Empty for manifests written before streaming.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// When the pages were fetched, in milliseconds since the epoch. Explicit downloads ignore it.
+    #[serde(default)]
+    pub fetched: u64,
+    /// An explicit download: kept until deleted, never expired by the reading cache. Older
+    /// manifests predate the reading cache, so they default to downloaded.
+    #[serde(default = "downloaded_by_default")]
+    pub downloaded: bool,
+}
+
+fn downloaded_by_default() -> bool {
+    true
+}
+
+impl CachedChapter {
+    /// Whether this manifest is still usable: an explicit download, or fetched within the week.
+    pub fn is_fresh(&self) -> bool {
+        self.downloaded
+            || self.fetched == 0
+            || now_ms().saturating_sub(self.fetched) < READ_CACHE_TTL.as_millis() as u64
+    }
 }
 
 fn chapter_dir(url: &str) -> PathBuf {
@@ -210,16 +249,32 @@ pub fn page_path(chapter_url: &str, file: &str) -> PathBuf {
     chapter_dir(chapter_url).join("pages").join(file)
 }
 
+#[allow(dead_code)] // the tests use it to check completeness
 pub fn has_chapter(url: &str) -> bool {
     load_chapter(url).is_some()
 }
 
-pub fn load_chapter(url: &str) -> Option<CachedChapter> {
+/// The manifest as written, even when only some of its pages are on disk.
+pub fn load_manifest(url: &str) -> Option<CachedChapter> {
     let text = std::fs::read_to_string(chapter_meta_path(url)).ok()?;
-    let chapter: CachedChapter = serde_json::from_str(&text).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn load_chapter(url: &str) -> Option<CachedChapter> {
+    let chapter = load_manifest(url)?;
     let complete = !chapter.pages.is_empty()
         && chapter.pages.iter().all(|p| page_path(url, &p.file).is_file());
     complete.then_some(chapter)
+}
+
+/// A complete chapter still inside the reading cache's week (or an explicit download).
+pub fn load_fresh_chapter(url: &str) -> Option<CachedChapter> {
+    let chapter = load_chapter(url)?;
+    chapter.is_fresh().then_some(chapter)
+}
+
+pub fn has_fresh_chapter(url: &str) -> bool {
+    load_fresh_chapter(url).is_some()
 }
 
 pub fn save_chapter(chapter: &CachedChapter) {
@@ -289,6 +344,9 @@ mod tests {
             label: "Chapter 1".into(),
             series: "Test".into(),
             pages: vec![ChapterPage { file: "0000.img".into(), w: 2, h: 2 }],
+            sources: vec!["https://test.invalid/c/1/0000.jpg".into()],
+            fetched: now_ms(),
+            downloaded: false,
         };
         save_chapter(&chapter);
         assert!(!has_chapter(&url), "a manifest without its pages isn't a download");
@@ -301,5 +359,39 @@ mod tests {
 
         forget_chapter(&url);
         assert!(load_chapter(&url).is_none());
+    }
+
+    #[test]
+    fn read_cache_expires_after_a_week_but_downloads_do_not() {
+        let url = format!("https://test.invalid/ttl/{}", std::process::id());
+        forget_chapter(&url);
+        write_page(&url, "0000.img", &[1, 2, 3, 4]);
+        let page = ChapterPage { file: "0000.img".into(), w: 2, h: 2 };
+
+        let fresh = CachedChapter {
+            url: url.clone(),
+            label: "Chapter 1".into(),
+            series: "Test".into(),
+            pages: vec![page.clone()],
+            sources: Vec::new(),
+            fetched: now_ms(),
+            downloaded: false,
+        };
+        save_chapter(&fresh);
+        assert!(load_fresh_chapter(&url).is_some(), "a just-read chapter is cached");
+
+        let stale = CachedChapter {
+            fetched: now_ms() - READ_CACHE_TTL.as_millis() as u64 - 1,
+            ..fresh.clone()
+        };
+        save_chapter(&stale);
+        assert!(load_chapter(&url).is_some(), "the files are still there");
+        assert!(load_fresh_chapter(&url).is_none(), "but they are a week old");
+
+        let download = CachedChapter { downloaded: true, ..stale };
+        save_chapter(&download);
+        assert!(load_fresh_chapter(&url).is_some(), "an explicit download never expires");
+
+        forget_chapter(&url);
     }
 }

@@ -63,18 +63,24 @@ resumes at that page. Progress is written to the cache folder as you read.
 description, where it came from, **Open on site**, and — for a source with a scraper — the whole
 **chapter list**, parsed from the series page.
 
-**Download** takes 1, 5, 10 or all of the newest chapters: page images are fetched four at a time on
-worker threads, written under the local cache, and the progress line counts chapters and pages. One
-batch runs per entry (a second press is ignored while it runs), so progress never restarts mid-batch. A downloaded
-chapter's row becomes **Read**, which opens the reader, with three layouts picked in the reader:
+**Read** opens any chapter, downloaded or not. The reader first fetches the chapter's page list,
+then streams the images one at a time as you reach them, writing each page to the local cache; a
+chapter fetched this way is kept for a week and fetched again once it is older. **Download** takes 1,
+5, 10 or all of the chapters after your read watermark: everything at or below the latest chapter
+you reached counts as read (rows below it are dimmed and say **Re-read**), so a download picks up at
+the next unread chapter in reading order and keeps walking forward. Page images are fetched four at
+a time on worker threads, written under the local cache, and the progress line counts chapters and
+pages. One batch runs per entry (a second press is ignored while it runs), so progress never
+restarts mid-batch. Explicit downloads are kept until deleted. The reader offers three layouts:
 **Manga** (one whole page, right to left), **Comic** (one whole page, left to right) and **Webtoon**
 (the default): every page of the chapter in one continuous vertical scroll. Each page is a box of its
 real proportions with a Page N - loading... placeholder, so the scroll length is right before
 anything decodes and you can see what is still coming. The strip is a clipped box whose content the
 app positions itself: wheel deltas, the **Scroll up** / **Scroll down** buttons and Up/Down/Page
 keys move an offset (clamped to the content), and the page at that offset is what queues the next
-eight pages, decoded one at a time. Pages more than fifteen behind are released. Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
-closes the reader. Rows still offer **Open** for the browser, and **Refresh** re-reads the site.
+eight pages, fetched and decoded one at a time. Pages more than fifteen behind are released. Arrow
+keys turn pages, `Left` is next in manga mode, and `Escape` closes the reader. **Refresh** re-reads
+the series from the site.
 
 Reading is its own full-window mode: the app's tabs, header and settings are hidden, and the page sits
 on a dark backdrop with a **‹** back bubble top-left and a floating rail of round buttons on the right
@@ -176,6 +182,7 @@ which can be written from that thread and wakes the window itself.
 ```
 %LOCALAPPDATA%\otaku-tracker\cache\settings\*.json              appearance, layout, download count
 %LOCALAPPDATA%\otaku-tracker\cache\progress\*.json              where each series was left off
+%LOCALAPPDATA%\otaku-tracker\cache\read\*.json                  the read watermark per series
 %LOCALAPPDATA%\otaku-tracker\cache\series\<hash>.json           parsed series (cover URL, chapters)
 %LOCALAPPDATA%\otaku-tracker\cache\covers\<hash>.img            the cover image, as downloaded
 %LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\index.json   page files + their pixel sizes
@@ -184,9 +191,13 @@ which can be written from that thread and wakes the window itself.
 
 Series are keyed by site + the entry's title (the JSON carries the real page URL); chapters by their
 page URL. The reader holds only the pages around the current one in memory (a decoded page is ~15 MB)
-and decodes failures into a visible error with **Try again** instead of a loading state that never ends. A chapter only counts as downloaded when its manifest is complete and every page file is
-there, so an interrupted batch resumes instead of believing itself finished. `Refresh` drops the
-series; the reader reads page files straight off disk and decodes them on a worker.
+and turns failures into a visible error with **Try again** instead of a loading state that never
+ends. A chapter only counts as downloaded when its manifest is complete and every page file is
+there, so an interrupted read or batch resumes instead of believing itself finished. A chapter
+fetched for reading (rather than downloaded) is fresh for seven days; after that its manifest is
+dropped and the next read fetches it again. Explicit downloads never expire. `Refresh` drops the
+series; the reader decodes page files off disk on a worker and streams missing pages from the site
+one at a time.
 
 Adding a site means adding its rules here and its domain to `supported`. The archived Kotatsu parsers
 are Kotlin, so nothing is imported from them — the catalog only tells us which sites exist.
