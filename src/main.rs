@@ -535,6 +535,7 @@ impl State {
             scroll_page: std::cell::Cell::new(0),
             requested_from: std::cell::Cell::new(usize::MAX),
         });
+        self.scroll_offset.set(0.0);
         self.screen = Screen::Reader;
         self.ensure_page();
         self.record_progress();
@@ -1616,16 +1617,22 @@ fn wheel_offset(current: f32, dy: f32, max: f32) -> f32 {
     (current + dy).clamp(0.0, max.max(0.0))
 }
 
+/// Scrolls the webtoon strip by `dy` points, from a button or a key.
+/// Scrolls the webtoon strip by `dy` points, from a wheel, a button or a key.
+fn scroll_by(s: &mut State, dy: f32) {
+    let y = wheel_offset(s.scroll_offset.get(), dy, s.scroll_max.get());
+    s.scroll_offset.set(y);
+}
+
 /// Handles wheel deltas over the reader's page area and scrolls the webtoon strip.
-fn wheel_reader(s: &mut State, e: WheelEvent, tx: &mut Tx) -> bool {
-    let Some(reading) = &s.reading else { return false };
+fn wheel_reader(s: &mut State, e: WheelEvent, _tx: &mut Tx) -> bool {
+    if s.reading.is_none() {
+        return false;
+    }
     if s.settings.mode != ReadMode::Webtoon {
         return false;
     }
-    let key = format!("reader-strip-{}", reading.chapter);
-    let y = wheel_offset(s.scroll_offset.get(), e.dy, s.scroll_max.get());
-    s.scroll_offset.set(y);
-    tx.scroll_to_instant(key, 0.0, y);
+    scroll_by(s, e.dy);
     true
 }
 
@@ -1637,15 +1644,8 @@ fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Them
     // laid out after scrolling, the viewport box stays put, and the difference is the offset.
     let strip_key = format!("reader-strip-{}", reading.chapter);
     let content_key = format!("wt-content-{}", reading.chapter);
-    let rects = cx.window_layout(&strip_key).zip(cx.window_layout(&content_key));
-    let visible = rects
-        .map(|(viewport, content)| {
-            page_at_offset(&reading.sizes, (viewport[1] - content[1]).max(0.0), WIDTH)
-        })
-        .unwrap_or(0);
-    reading.scroll_page.set(visible);
-
-    // Bounds the wheel handler clamps against.
+    // The strip is moved by our own offset: a clipped box with the content positioned inside it.
+    // That keeps scrolling under the app's control (Rune's scroll requests didn't land here).
     let total: f32 = reading
         .sizes
         .iter()
@@ -1654,10 +1654,12 @@ fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Them
             WIDTH * h as f32 / w as f32 + 2.0
         })
         .sum();
-    if let Some((viewport, content)) = rects {
-        s.scroll_offset.set((viewport[1] - content[1]).max(0.0));
-        s.scroll_max.set((total - viewport[3]).max(0.0));
-    }
+    let viewport_h = cx.window_layout(&strip_key).map(|r| r[3]).unwrap_or(480.0);
+    s.scroll_max.set((total - viewport_h).max(0.0));
+    let offset = s.scroll_offset.get().clamp(0.0, s.scroll_max.get());
+    s.scroll_offset.set(offset);
+    let visible = page_at_offset(&reading.sizes, offset, WIDTH);
+    reading.scroll_page.set(visible);
 
     // Crossing into another page queues it and the pages after it.
     if reading.requested_from.get() != visible {
@@ -1708,13 +1710,15 @@ fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Them
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .clip_rounded(tok::radius::MD)
+        .on_wheel(wheel_reader)
         .child(
             col()
                 .key(content_key)
                 .w_full()
                 .items_center()
                 .gap(2.0)
+                .absolute(0.0, -offset)
                 .children(pages),
         )
 }
@@ -1827,6 +1831,40 @@ fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
 
     let nav = {
         let mut paging = row().gap(8.0);
+        if s.settings.mode == ReadMode::Webtoon {
+            // Buttons as well as the wheel: some pointers never reach the strip.
+            paging = paging
+                .child(
+                    el()
+                        .key("scroll-up")
+                        .role("button")
+                        .label("Scroll up")
+                        .focusable(true)
+                        .px(12.0)
+                        .py(7.0)
+                        .radius(tok::radius::SM)
+                        .fill(t.control_track)
+                        .hover(t.hover)
+                        .press_scale(0.97)
+                        .on_press(|s: &mut State| scroll_by(s, -420.0))
+                        .child(text("Scroll up").font(type_::LABEL).color(t.text)),
+                )
+                .child(
+                    el()
+                        .key("scroll-down")
+                        .role("button")
+                        .label("Scroll down")
+                        .focusable(true)
+                        .px(12.0)
+                        .py(7.0)
+                        .radius(tok::radius::SM)
+                        .fill(t.control_track)
+                        .hover(t.hover)
+                        .press_scale(0.97)
+                        .on_press(|s: &mut State| scroll_by(s, 420.0))
+                        .child(text("Scroll down").font(type_::LABEL).color(t.text)),
+                );
+        }
         if s.settings.mode != ReadMode::Webtoon {
             let previous = nav_chip("Previous page", t, |s| s.turn_page(-1));
             let next = nav_chip("Next page", t, |s| s.turn_page(1));
@@ -1862,9 +1900,6 @@ fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
                 .min_h(0.0)
                 .radius(tok::radius::MD)
                 .fill(t.card)
-                // The whole page area takes the wheel, not just the strip: the pointer is
-                // usually over a page image, and this way padding counts too.
-                .on_wheel(wheel_reader)
                 .child(page),
         )
         .child(nav)
@@ -2744,11 +2779,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             _ => None,
         };
         if let Some(step) = step {
-            if let Some(reading) = &s.reading {
-                let key = format!("reader-strip-{}", reading.chapter);
-                let y = wheel_offset(s.scroll_offset.get(), step, s.scroll_max.get());
-                s.scroll_offset.set(y);
-                _tx.scroll_to_instant(key, 0.0, y);
+            if s.reading.is_some() {
+                scroll_by(s, step);
                 return true;
             }
         }
@@ -3006,6 +3038,63 @@ mod tests {
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         let after = rt.presented("row-0").unwrap().0[1];
         eprintln!("row-0 y: {before} -> {after}");
+    }
+
+    #[test]
+    fn probe_scroll_bounds() {
+        let _guard = cache_guard();
+        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=229";
+        cache_fake_chapter(url, 20);
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_chapter(1, 3);
+        let mut rt = Runtime::new(state, view, (900.0, 720.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        eprintln!("last page rect={:?}", rt.presented("wt-page-19"));
+        eprintln!("first page rect={:?}", rt.presented("wt-page-0"));
+        eprintln!(
+            "offset={} max={} visible={}",
+            rt.state.scroll_offset.get(),
+            rt.state.scroll_max.get(),
+            rt.state.reading.as_ref().unwrap().scroll_page.get()
+        );
+        cache::forget_chapter(url);
+    }
+
+    #[test]
+    fn the_scroll_buttons_move_the_strip() {
+        let _guard = cache_guard();
+        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=229";
+        cache_fake_chapter(url, 20);
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_chapter(1, 3);
+        let mut rt = Runtime::new(state, view, (900.0, 720.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.scroll_offset.get(), 0.0);
+        assert!(rt.state.scroll_max.get() > 0.0, "bounds known: {}", rt.state.scroll_max.get());
+
+        let first = rt.presented("wt-page-0").expect("page 0 is drawn").0[1];
+
+        // One press scrolls 420 pt; the fake pages are 840 pt tall, so the second crosses into
+        // the next page.
+        press(&mut rt, "scroll-down");
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.scroll_offset.get(), 420.0);
+        press(&mut rt, "scroll-down");
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let moved = rt.presented("wt-page-0").expect("page 0 is drawn").0[1];
+        assert!(moved < first - 400.0, "the strip moved up: {first} -> {moved}");
+        assert_eq!(rt.state.reading.as_ref().unwrap().scroll_page.get(), 1);
+        assert_eq!(rt.state.scroll_offset.get(), 840.0);
+        cache::forget_chapter(url);
     }
 
     #[test]

@@ -70,10 +70,10 @@ chapter's row becomes **Read**, which opens the reader, with three layouts picke
 **Manga** (one whole page, right to left), **Comic** (one whole page, left to right) and **Webtoon**
 (the default): every page of the chapter in one continuous vertical scroll. Each page is a box of its
 real proportions with a Page N - loading... placeholder, so the scroll length is right before
-anything decodes and you can see what is still coming. The page at the top of the viewport is read
-from the layout each build (Cx::window_layout of the strip and its content); crossing into a new
-page queues it and the eight after it, decoded one at a time, and pages more than fifteen behind the
-viewport are released. No draw handler is involved, so it works the same headless or windowed. Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
+anything decodes and you can see what is still coming. The strip is a clipped box whose content the
+app positions itself: wheel deltas, the **Scroll up** / **Scroll down** buttons and Up/Down/Page
+keys move an offset (clamped to the content), and the page at that offset is what queues the next
+eight pages, decoded one at a time. Pages more than fifteen behind are released. Arrow keys turn pages, `Left` is next in manga mode, and `Escape`
 closes the reader. Rows still offer **Open** for the browser, and **Refresh** re-reads the site.
 
 **Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog, in two
