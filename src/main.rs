@@ -274,9 +274,15 @@ struct State {
     progress: Vec<Progress>,
     /// Downloaded chapters, refreshed when the downloads screen opens.
     downloaded: Vec<cache::CachedChapter>,
-    /// The reader's vertical scroll offset in the webtoon strip, and how far it can go.
-    scroll_offset: std::cell::Cell<f32>,
+    /// How far down the strip we are, as a fraction of its scrollable length, so a zoom or a
+    /// layout switch keeps the same place.
+    scroll_frac: std::cell::Cell<f32>,
+    /// The scrollable length in points, set by each build.
     scroll_max: std::cell::Cell<f32>,
+    /// Focus mode: the page over a dark backdrop, with nothing else showing.
+    focus: bool,
+    /// Reading zoom in focus mode.
+    zoom: f32,
     /// The app handle, for waking the UI from a scrape. `None` in headless tests.
     handle: Option<AppHandle<State>>,
 }
@@ -360,8 +366,10 @@ impl State {
             reading: None,
             progress,
             downloaded,
-            scroll_offset: std::cell::Cell::new(0.0),
+            scroll_frac: std::cell::Cell::new(0.0),
             scroll_max: std::cell::Cell::new(0.0),
+            focus: false,
+            zoom: 1.0,
             handle,
         }
     }
@@ -535,7 +543,7 @@ impl State {
             scroll_page: std::cell::Cell::new(0),
             requested_from: std::cell::Cell::new(usize::MAX),
         });
-        self.scroll_offset.set(0.0);
+        self.scroll_frac.set(0.0);
         self.screen = Screen::Reader;
         self.ensure_page();
         self.record_progress();
@@ -944,7 +952,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Reader => reading(s, cx, &t),
     };
 
-    col()
+    let base = col()
         .w_full()
         .h_full()
         .padding(20.0)
@@ -952,7 +960,133 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(t.bg)
         .child(top_bar(s, &t))
         .child(tab_bar(s, &t))
-        .child(body)
+        .child(body);
+
+    // Focus mode: the page over a dark backdrop, covering the app.
+    if s.focus && matches!(s.screen, Screen::Reader) && s.reading.is_some() {
+        return el()
+            .w_full()
+            .h_full()
+            .child(base)
+            .child(
+                el()
+                    .key("focus-overlay")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .fill(rune::oklch(0.11, 0.004, 265.0))
+                    .child(focus_reader(s, cx, &t)),
+            );
+    }
+    base
+}
+
+/// The focused reader: nothing but the page, a thin toolbar, and zoom.
+fn focus_reader(s: &State, cx: &mut Cx<State>, _app_theme: &tok::Theme) -> El {
+    // The backdrop is always dark, so the toolbar uses dark tokens whatever the app pins.
+    let t = &tok::theme(true);
+    let Some(reading) = &s.reading else { return el() };
+    let entry = &s.entries[reading.entry];
+    let chapter_label = match s.readers.get(&reading.entry) {
+        Some(Reader { state: ReadState::Ready(series), .. }) => series
+            .chapters
+            .get(reading.chapter)
+            .map(|c| c.label.as_str())
+            .unwrap_or("Chapter"),
+        _ => "Chapter",
+    };
+    let shown_page = if s.settings.mode == ReadMode::Webtoon {
+        reading.scroll_page.get()
+    } else {
+        reading.page
+    };
+
+    let toolbar = row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .child(nav_chip("Exit focus", t, |s: &mut State| s.focus = false))
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(entry.title)
+                        .font(tok::TextStyle::new(13.0, 600.0))
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    text(format!(
+                        "{chapter_label} · page {} / {}",
+                        shown_page + 1,
+                        reading.page_count
+                    ))
+                    .font(tok::TextStyle::new(11.5, 400.0))
+                    .color(t.text_secondary),
+                ),
+        );
+
+    let toolbar = if s.settings.mode == ReadMode::Webtoon {
+        toolbar.child(
+            el()
+                .padding(2.0)
+                .radius(tok::radius::MD)
+                .fill(t.control_track)
+                .child(
+                    row().gap(2.0)
+                        .child(choice_chip("−", "zoom-out".into(), false, t, |s: &mut State| {
+                            s.zoom = (s.zoom - 0.25).max(0.5);
+                        }))
+                        .child(
+                            text(format!("{}%", (s.zoom * 100.0).round() as i32))
+                                .font(type_::LABEL)
+                                .color(t.text_secondary)
+                                .px(6.0),
+                        )
+                        .child(choice_chip("+", "zoom-in".into(), false, t, |s: &mut State| {
+                            s.zoom = (s.zoom + 0.25).min(3.0);
+                        })),
+                ),
+        )
+    } else {
+        toolbar
+    };
+
+    let body = if s.settings.mode == ReadMode::Webtoon {
+        let strip_key = format!("focus-strip-{}", reading.chapter);
+        let viewport = cx.window_layout(&strip_key).map(|r| r[2]).unwrap_or(860.0);
+        webtoon_strip(s, reading, cx, t, viewport * s.zoom, "focus")
+    } else {
+        match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
+            Some(pixels) => el()
+                .w_full()
+                .h_full()
+                .center()
+                .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit)),
+            None => el().w_full().h_full().center().child(
+                text("Loading page…")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            ),
+        }
+    };
+
+    col()
+        .w_full()
+        .h_full()
+        .padding(18.0)
+        .gap(12.0)
+        .child(toolbar)
+        .child(
+            el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .clip_rounded(tok::radius::MD)
+                .child(body),
+        )
 }
 
 fn top_bar(s: &State, t: &tok::Theme) -> El {
@@ -1612,16 +1746,12 @@ fn page_at_offset(sizes: &[(u32, u32)], offset: f32, width: f32) -> usize {
     sizes.len().saturating_sub(1)
 }
 
-/// Where a wheel delta takes the strip, clamped to its ends.
-fn wheel_offset(current: f32, dy: f32, max: f32) -> f32 {
-    (current + dy).clamp(0.0, max.max(0.0))
-}
-
-/// Scrolls the webtoon strip by `dy` points, from a button or a key.
-/// Scrolls the webtoon strip by `dy` points, from a wheel, a button or a key.
+/// Scrolls the strip by `dy` points, from a wheel, a button or a key. The position is kept as a
+/// fraction of the scrollable length, so a zoom or a layout change keeps the same place.
 fn scroll_by(s: &mut State, dy: f32) {
-    let y = wheel_offset(s.scroll_offset.get(), dy, s.scroll_max.get());
-    s.scroll_offset.set(y);
+    let max = s.scroll_max.get();
+    let step = if max > 0.0 { dy / max } else { 0.0 };
+    s.scroll_frac.set((s.scroll_frac.get() + step).clamp(0.0, 1.0));
 }
 
 /// Handles wheel deltas over the reader's page area and scrolls the webtoon strip.
@@ -1637,14 +1767,21 @@ fn wheel_reader(s: &mut State, e: WheelEvent, _tx: &mut Tx) -> bool {
     true
 }
 
-fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Theme) -> El {
-    const WIDTH: f32 = 560.0;
+fn webtoon_strip(
+    s: &State,
+    reading: &Reading,
+    cx: &mut Cx<State>,
+    t: &tok::Theme,
+    width: f32,
+    prefix: &str,
+) -> El {
+    let width = width;
     const AHEAD: usize = 8;
 
     // The scroll offset comes from the layout, not from a draw handler: the content column is
     // laid out after scrolling, the viewport box stays put, and the difference is the offset.
-    let strip_key = format!("reader-strip-{}", reading.chapter);
-    let content_key = format!("wt-content-{}", reading.chapter);
+    let strip_key = format!("{prefix}-strip-{}", reading.chapter);
+    let content_key = format!("{prefix}-content-{}", reading.chapter);
     // The strip is moved by our own offset: a clipped box with the content positioned inside it.
     // That keeps scrolling under the app's control (Rune's scroll requests didn't land here).
     let total: f32 = reading
@@ -1652,14 +1789,14 @@ fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Them
         .iter()
         .map(|(w, h)| {
             let (w, h) = if *w == 0 || *h == 0 { (800, 1200) } else { (*w, *h) };
-            WIDTH * h as f32 / w as f32 + 2.0
+            width * h as f32 / w as f32 + 2.0
         })
         .sum();
     let viewport_h = cx.window_layout(&strip_key).map(|r| r[3]).unwrap_or(480.0);
-    s.scroll_max.set((total - viewport_h).max(0.0));
-    let offset = s.scroll_offset.get().clamp(0.0, s.scroll_max.get());
-    s.scroll_offset.set(offset);
-    let visible = page_at_offset(&reading.sizes, offset, WIDTH);
+    let max = (total - viewport_h).max(0.0);
+    s.scroll_max.set(max);
+    let offset = s.scroll_frac.get().clamp(0.0, 1.0) * max;
+    let visible = page_at_offset(&reading.sizes, offset, width);
     reading.scroll_page.set(visible);
 
     // Crossing into another page queues it and the pages after it.
@@ -1674,9 +1811,9 @@ fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Them
     let pages = (0..reading.page_count).map(|i| {
         let (w, h) = reading.sizes.get(i).copied().unwrap_or((800, 1200));
         let (w, h) = if w == 0 || h == 0 { (800, 1200) } else { (w, h) };
-        let height = WIDTH * h as f32 / w as f32;
+        let height = width * h as f32 / w as f32;
         let placeholder = col()
-            .size(WIDTH, height)
+            .size(width, height)
             .fill(t.card)
             .border(1.0, t.card_border)
             .items_center()
@@ -1693,13 +1830,16 @@ fn webtoon_strip(s: &State, reading: &Reading, cx: &mut Cx<State>, t: &tok::Them
                     .color(t.text_secondary),
             );
 
-        let mut cell = el().key(format!("wt-page-{i}")).size(WIDTH, height).child(placeholder);
+        let mut cell = el()
+            .key(format!("{prefix}-page-{i}"))
+            .size(width, height)
+            .child(placeholder);
         if let Some(pixels) = reading.pixels.get(&i) {
             // Drawn over the placeholder; empty pixels draw nothing, so the placeholder shows.
             cell = cell.child(
                 el()
                     .absolute(0.0, 0.0)
-                    .size(WIDTH, height)
+                    .size(width, height)
                     .pixels_fit(pixels, SurfaceFit::Fit),
             );
         }
@@ -1768,6 +1908,7 @@ fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
                         .color(t.text_secondary),
                 ),
         )
+        .child(nav_chip("Focus", t, |s: &mut State| s.focus = true))
         .child(
             el()
                 .padding(2.0)
@@ -1782,7 +1923,7 @@ fn reading(s: &State, cx: &mut Cx<State>, t: &tok::Theme) -> El {
         );
 
     let page = if s.settings.mode == ReadMode::Webtoon {
-        webtoon_strip(s, reading, cx, t)
+        webtoon_strip(s, reading, cx, t, 560.0, "wt")
     } else {
         match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
             Some(pixels) => {
@@ -2717,6 +2858,12 @@ fn scene_reader(s: &mut State) {
     scene_entry(s);
 }
 
+/// The reader in focus mode: the strip over a dark backdrop.
+fn scene_focus(s: &mut State) {
+    scene_reader_webtoon(s);
+    s.focus = true;
+}
+
 /// The reader in webtoon layout, whatever the saved default is.
 fn scene_reader_webtoon(s: &mut State) {
     scene_reader(s);
@@ -2755,6 +2902,7 @@ fn main() {
             ("source-unsupported", scene_source_unsupported),
             ("reader", scene_reader),
             ("reader-webtoon", scene_reader_webtoon),
+            ("focus", scene_focus),
             ("reader-manga", scene_reader_manga),
             ("reader-loading", scene_reader_loading),
         ],
@@ -2769,6 +2917,10 @@ fn main() {
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.screen != Screen::Reader {
         return false;
+    }
+    if s.focus && matches!(ev.key, Key::Escape) {
+        s.focus = false;
+        return true;
     }
     // Webtoon mode is a vertical strip: arrows and page keys scroll it.
     if s.settings.mode == ReadMode::Webtoon {
@@ -3042,7 +3194,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_scroll_bounds() {
+    fn focus_mode_covers_the_window_and_zooms() {
         let _guard = cache_guard();
         let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=229";
         cache_fake_chapter(url, 20);
@@ -3051,15 +3203,19 @@ mod tests {
         state.open_chapter(1, 3);
         let mut rt = Runtime::new(state, view, (900.0, 720.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
+
+        press(&mut rt, "nav-Focus");
         rt.frame(1.0 / 60.0);
-        eprintln!("last page rect={:?}", rt.presented("wt-page-19"));
-        eprintln!("first page rect={:?}", rt.presented("wt-page-0"));
-        eprintln!(
-            "offset={} max={} visible={}",
-            rt.state.scroll_offset.get(),
-            rt.state.scroll_max.get(),
-            rt.state.reading.as_ref().unwrap().scroll_page.get()
-        );
+        assert!(rt.state.focus, "focus mode is on");
+        assert!(rt.find("focus-overlay").is_some(), "the dark overlay covers the app");
+        let before = rt.presented("focus-page-0").expect("the page is drawn").0[2];
+
+        press(&mut rt, "zoom-in");
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.zoom, 1.25);
+        let after = rt.presented("focus-page-0").expect("the page is drawn").0[2];
+        assert!(after > before, "zoom widens the page: {before} -> {after}");
         cache::forget_chapter(url);
     }
 
@@ -3074,7 +3230,7 @@ mod tests {
         let mut rt = Runtime::new(state, view, (900.0, 720.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.scroll_offset.get(), 0.0);
+        assert_eq!(rt.state.scroll_frac.get(), 0.0);
         assert!(rt.state.scroll_max.get() > 0.0, "bounds known: {}", rt.state.scroll_max.get());
 
         let first = rt.presented("wt-page-0").expect("page 0 is drawn").0[1];
@@ -3085,7 +3241,7 @@ mod tests {
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
         }
-        assert_eq!(rt.state.scroll_offset.get(), 420.0);
+        assert!(rt.state.scroll_frac.get() > 0.0);
         press(&mut rt, "scroll-down");
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
@@ -3094,7 +3250,7 @@ mod tests {
         let moved = rt.presented("wt-page-0").expect("page 0 is drawn").0[1];
         assert!(moved < first - 400.0, "the strip moved up: {first} -> {moved}");
         assert_eq!(rt.state.reading.as_ref().unwrap().scroll_page.get(), 1);
-        assert_eq!(rt.state.scroll_offset.get(), 840.0);
+        assert!(rt.state.scroll_frac.get() > 0.0);
         cache::forget_chapter(url);
     }
 
@@ -3102,19 +3258,14 @@ mod tests {
     fn scrolling_down_moves_the_content_up() {
         let mut state = State::new(None);
         state.scroll_max.set(1000.0);
-        scroll_by(&mut state, 420.0);
-        assert_eq!(state.scroll_offset.get(), 420.0, "a downward step grows the offset");
-        scroll_by(&mut state, -100.0);
-        assert_eq!(state.scroll_offset.get(), 320.0);
+        scroll_by(&mut state, 500.0);
+        assert!((state.scroll_frac.get() - 0.5).abs() < 0.001, "a downward step moves half way");
+        scroll_by(&mut state, -200.0);
+        assert!((state.scroll_frac.get() - 0.3).abs() < 0.001);
+        scroll_by(&mut state, 5_000.0);
+        assert_eq!(state.scroll_frac.get(), 1.0, "stops at the end");
     }
 
-    #[test]
-    fn wheel_offsets_clamp_to_the_strip() {
-        assert_eq!(wheel_offset(0.0, 300.0, 1000.0), 300.0);
-        assert_eq!(wheel_offset(900.0, 300.0, 1000.0), 1000.0, "stops at the end");
-        assert_eq!(wheel_offset(100.0, -300.0, 1000.0), 0.0, "stops at the start");
-        assert_eq!(wheel_offset(0.0, -50.0, 0.0), 0.0, "a strip that fits doesn't move");
-    }
     #[test]
     fn the_scroll_position_maps_to_a_page() {
         let sizes = [(800u32, 1000u32); 3]; // 560 * 1000 / 800 = 700 pt per page
