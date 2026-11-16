@@ -17,9 +17,8 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 
 use rune::tok::{self, type_};
 use rune::{
-    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx,
-    WheelEvent, col,
-    el, row, text, text_input,
+    AppHandle, AppSpec, Color, Cx, El, Icon, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit,
+    Tx, WheelEvent, col, el, row, text, text_input,
 };
 
 /// What kind of thing an entry is. Picks the cover tint and the label on the card.
@@ -111,6 +110,123 @@ enum ReadState {
     Loading,
     Ready(Box<scrape::Series>),
     Failed(String),
+}
+
+/// Site icons for the catalog: four workers fetch and cache them, and the grid shows each one as
+/// it lands. Headless runs (tests, snapshots) have no workers and no network.
+struct FaviconCache {
+    icons: Mutex<HashMap<String, Pixels>>,
+    requested: Mutex<HashSet<String>>,
+    /// Hosts with no icon on disk, so a render doesn't retry the read every frame.
+    missing: Mutex<HashSet<String>>,
+    jobs: Mutex<Vec<String>>,
+    wake: std::sync::Condvar,
+    enabled: bool,
+}
+
+impl FaviconCache {
+    fn new(handle: Option<AppHandle<State>>) -> std::sync::Arc<Self> {
+        let cache = std::sync::Arc::new(Self {
+            icons: Mutex::new(HashMap::new()),
+            requested: Mutex::new(HashSet::new()),
+            missing: Mutex::new(HashSet::new()),
+            jobs: Mutex::new(Vec::new()),
+            wake: std::sync::Condvar::new(),
+            enabled: handle.is_some(),
+        });
+        let Some(handle) = handle else { return cache };
+        for _ in 0..4 {
+            let store = std::sync::Arc::clone(&cache);
+            let handle = handle.clone();
+            std::thread::spawn(move || loop {
+                let host = {
+                    let mut jobs = store.jobs.lock().unwrap();
+                    loop {
+                        if let Some(job) = jobs.pop() {
+                            break job;
+                        }
+                        jobs = store.wake.wait(jobs).unwrap();
+                    }
+                };
+                if store.icons.lock().unwrap().contains_key(&host) {
+                    continue;
+                }
+                let bytes = cache::load_favicon(&host)
+                    .filter(|bytes| {
+                        scrape::rgba_from_bytes(bytes)
+                            .is_ok_and(|(w, h, _)| w >= 8 && h >= 8)
+                    })
+                    .or_else(|| fetch_favicon(&host));
+                let Some(bytes) = bytes else { continue };
+                let Ok((w, h, rgba)) = scrape::rgba_from_bytes(&bytes) else { continue };
+                if w < 8 || h < 8 {
+                    continue;
+                }
+                let pixels = Pixels::new();
+                pixels.set(w, h, rgba);
+                store.icons.lock().unwrap().insert(host, pixels);
+                handle.update(|s: &mut State, _: &mut Tx| {
+                    s.favicon_epoch = s.favicon_epoch.wrapping_add(1);
+                });
+            });
+        }
+        cache
+    }
+
+    /// The icon if it is already on disk or decoded; the caller falls back to an initial.
+    fn icon(&self, host: &str) -> Option<Pixels> {
+        if let Some(pixels) = self.icons.lock().unwrap().get(host) {
+            return (pixels.size().0 > 0).then(|| pixels.clone());
+        }
+        if self.missing.lock().unwrap().contains(host) {
+            return None;
+        }
+        let Some(bytes) = cache::load_favicon(host) else {
+            self.missing.lock().unwrap().insert(host.to_string());
+            return None;
+        };
+        let pixels = Pixels::new();
+        show_cover(&pixels, &bytes);
+        if pixels.size().0 < 8 || pixels.size().1 < 8 {
+            self.missing.lock().unwrap().insert(host.to_string());
+            return None;
+        }
+        self.icons.lock().unwrap().insert(host.to_string(), pixels.clone());
+        Some(pixels)
+    }
+
+    /// Asks for a site's icon once; repeated calls (every frame) are free.
+    fn ensure(&self, host: &str) {
+        if !self.enabled || host.is_empty() {
+            return;
+        }
+        if self.icons.lock().unwrap().contains_key(host) {
+            return;
+        }
+        if !self.requested.lock().unwrap().insert(host.to_string()) {
+            return;
+        }
+        self.jobs.lock().unwrap().push(host.to_string());
+        self.wake.notify_one();
+    }
+}
+
+/// The site's own `/favicon.ico`, or a 64 px copy from Google's favicon service.
+fn fetch_favicon(host: &str) -> Option<Vec<u8>> {
+    for url in [
+        format!("https://{host}/favicon.ico"),
+        format!("https://www.google.com/s2/favicons?domain={host}&sz=64"),
+    ] {
+        if let Ok(bytes) = scrape::icon_bytes(&url) {
+            if let Ok((w, h, _)) = scrape::rgba_from_bytes(&bytes) {
+                if w >= 8 && h >= 8 {
+                    cache::save_favicon(host, &bytes);
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A batch download running on a worker thread.
@@ -296,6 +412,24 @@ struct ReadMark {
     chapter: usize,
 }
 
+/// The chapter-range picker on an entry: two editable chapter numbers.
+struct RangePicker {
+    entry: usize,
+    from: TextEdit,
+    to: TextEdit,
+}
+
+/// What a range preset fills in.
+#[derive(Clone, Copy)]
+enum RangePreset {
+    /// The next N unread chapters.
+    Next(usize),
+    /// Every unread chapter.
+    Unread,
+    /// Every chapter, read or not.
+    All,
+}
+
 /// Explore's two display forms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ExploreView {
@@ -314,6 +448,12 @@ struct State {
     query: TextEdit,
     /// Explore as a list of rows or a grid of icon tiles.
     explore_view: ExploreView,
+    /// How far down the Explore list is scrolled, for loading only the icons in view.
+    explore_scroll: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Site favicons, fetched and cached by background workers.
+    favicons: std::sync::Arc<FaviconCache>,
+    /// Bumped when a favicon lands so the screen that was waiting for it rebuilds.
+    favicon_epoch: u64,
     /// Scraped pages, by host. `Loading` means a worker thread is on it.
     feeds: HashMap<String, Feed>,
     /// Series opened for reading, by entry index.
@@ -324,6 +464,8 @@ struct State {
     downloads: HashMap<usize, Downloads>,
     /// The chapter open in the reader.
     reading: Option<Reading>,
+    /// The open chapter-range picker, if the entry has one.
+    range: Option<RangePicker>,
     /// Reading progress, newest first.
     progress: Vec<Progress>,
     /// How far each series has been read, by title.
@@ -418,11 +560,15 @@ impl State {
             screen: Screen::Recent,
             query: TextEdit::new(""),
             explore_view: ExploreView::default(),
+            explore_scroll: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            favicons: FaviconCache::new(handle.clone()),
+            favicon_epoch: 0,
             feeds: HashMap::new(),
             readers: HashMap::new(),
             covers,
             downloads: HashMap::new(),
             reading: None,
+            range: None,
             progress,
             read_marks,
             downloaded,
@@ -537,8 +683,11 @@ impl State {
         }
     }
 
-    /// Downloads the newest `count` undownloaded chapters (all of them when `None`).
-    fn download(&mut self, index: usize, count: Option<usize>) {
+    /// Starts a batch for an explicit set of chapters, in the order given.
+    fn start_download(&mut self, index: usize, chapters: Vec<scrape::Chapter>) {
+        if chapters.is_empty() {
+            return;
+        }
         let Some(handle) = self.handle.clone() else { return };
         // One batch per entry: a second press while pages are still arriving would restart the
         // counters and leave two threads fighting over the same progress line.
@@ -550,21 +699,6 @@ impl State {
         let Some(entry) = self.entries.get(index) else { return };
         let domain = entry.source.host;
         let title = entry.title.to_string();
-        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
-            return;
-        };
-        // Everything at or below the read watermark is already read, so a download starts at the
-        // next unread chapter and walks forward in reading order.
-        let through = self.read_mark(index).map(|m| m.through);
-        let chapters: Vec<scrape::Chapter> = unread_chapters(series, through)
-            .into_iter()
-            .filter(|c| !cache::has_fresh_chapter(&c.url))
-            .take(count.unwrap_or(usize::MAX))
-            .cloned()
-            .collect();
-        if chapters.is_empty() {
-            return;
-        }
 
         let id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
         self.downloads.insert(
@@ -609,6 +743,100 @@ impl State {
             }
             report(&handle, index, id, |d| d.finished = true);
         });
+    }
+
+    /// Opens the chapter-range picker on an entry, defaulting to the next five unread chapters.
+    fn open_range(&mut self, index: usize) {
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
+            return;
+        };
+        let through = self.read_mark(index).map(|m| m.through);
+        let unread = unread_chapters(series, through);
+        let numbers: Vec<f64> = unread.iter().filter_map(|c| chapter_number(&c.label)).collect();
+        let all: Vec<f64> = series.chapters.iter().filter_map(|c| chapter_number(&c.label)).collect();
+        let first = all.iter().copied().fold(f64::INFINITY, f64::min);
+        let last = all.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let from = numbers.first().copied().unwrap_or(first);
+        let span = if self.settings.download_count == 0 {
+            numbers.len().max(1)
+        } else {
+            self.settings.download_count.max(1)
+        };
+        let to = numbers
+            .get(span - 1)
+            .copied()
+            .or_else(|| numbers.last().copied())
+            .unwrap_or(last);
+        let mut from_field = TextEdit::new(number_label(from));
+        from_field.set_caret(from_field.text.len());
+        let mut to_field = TextEdit::new(number_label(to));
+        to_field.set_caret(to_field.text.len());
+        self.range = Some(RangePicker { entry: index, from: from_field, to: to_field });
+    }
+
+    /// Fills the open picker with a preset: the next N unread chapters, every unread chapter, or
+    /// every chapter.
+    fn fill_range(&mut self, index: usize, preset: RangePreset) {
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
+            return;
+        };
+        let through = self.read_mark(index).map(|m| m.through);
+        let unread = unread_chapters(series, through);
+        let numbers: Vec<f64> = unread.iter().filter_map(|c| chapter_number(&c.label)).collect();
+        let all: Vec<f64> = series.chapters.iter().filter_map(|c| chapter_number(&c.label)).collect();
+        let (from, to) = match preset {
+            RangePreset::Next(count) => {
+                let Some(first) = numbers.first().copied() else { return };
+                let last = numbers
+                    .get(count.saturating_sub(1))
+                    .copied()
+                    .or_else(|| numbers.last().copied())
+                    .unwrap_or(first);
+                (first, last)
+            }
+            RangePreset::Unread => {
+                let (Some(first), Some(last)) = (numbers.first().copied(), numbers.last().copied())
+                else {
+                    return;
+                };
+                (first, last)
+            }
+            RangePreset::All => {
+                let first = all.iter().copied().fold(f64::INFINITY, f64::min);
+                let last = all.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                (first, last)
+            }
+        };
+        if let Some(range) = self.range.as_mut().filter(|r| r.entry == index) {
+            range.from.replace_text(number_label(from));
+            range.to.replace_text(number_label(to));
+        }
+    }
+
+    /// Downloads every chapter whose number falls inside the typed range (in either order).
+    fn download_range(&mut self, index: usize) {
+        let (from_text, to_text) = match self.range.as_ref().filter(|r| r.entry == index) {
+            Some(range) => (range.from.text.clone(), range.to.text.clone()),
+            None => return,
+        };
+        let (Some(a), Some(b)) = (parse_number(&from_text), parse_number(&to_text)) else {
+            return;
+        };
+        let (from, to) = (a.min(b), a.max(b));
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
+            return;
+        };
+        let mut chapters: Vec<scrape::Chapter> =
+            chapters_in_range(series, from, to).into_iter().cloned().collect();
+        chapters.sort_by(|a, b| {
+            let key = |c: &scrape::Chapter| chapter_number(&c.label).unwrap_or(f64::MAX);
+            key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if chapters.is_empty() {
+            return;
+        }
+        self.range = None;
+        self.start_download(index, chapters);
     }
 
     /// Opens a chapter in the reader. A chapter fetched within the last week reads straight from
@@ -1403,6 +1631,24 @@ fn unread_chapters<'a>(
     chapters
 }
 
+/// The chapters numbered from `from` to `to`, inclusive.
+fn chapters_in_range<'a>(
+    series: &'a scrape::Series,
+    from: f64,
+    to: f64,
+) -> Vec<&'a scrape::Chapter> {
+    series
+        .chapters
+        .iter()
+        .filter(|c| chapter_number(&c.label).is_some_and(|n| n >= from && n <= to))
+        .collect()
+}
+
+/// A chapter number typed into the range fields: `231`, `231.5`, or even `Chapter 231`.
+fn parse_number(text: &str) -> Option<f64> {
+    text.trim().parse().ok().or_else(|| chapter_number(text))
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = match s.settings.appearance {
         Appearance::System => cx.system_dark(),
@@ -1427,15 +1673,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Reader => reading(s, cx, &t),
     };
 
-    let base = col()
+    let base = row()
         .w_full()
         .h_full()
-        .padding(20.0)
-        .gap(14.0)
         .fill(t.bg)
-        .child(top_bar(s, &t))
-        .child(tab_bar(s, &t))
-        .child(body);
+        // A floating navigation rail, a small step in from the window edge.
+        .child(el().w(12.0))
+        .child(col().h_full().justify_center().child(tab_bar(s, dark, &t)))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .padding(20.0)
+                .gap(14.0)
+                .child(top_bar(s, &t))
+                .child(body),
+        );
 
     base
 }
@@ -1514,8 +1768,8 @@ fn subtitle(s: &State) -> String {
     }
 }
 
-/// Recent | Library | Explore | Downloads.
-fn tab_bar(s: &State, t: &tok::Theme) -> El {
+/// Recent | Library | Explore | Downloads | Settings, as a floating vertical rail of icons.
+fn tab_bar(s: &State, dark: bool, t: &tok::Theme) -> El {
     let active = match s.screen {
         Screen::Recent => 0,
         Screen::Library | Screen::Entry(_) | Screen::Reader => 1,
@@ -1523,45 +1777,78 @@ fn tab_bar(s: &State, t: &tok::Theme) -> El {
         Screen::Downloads => 3,
         Screen::Settings => 4,
     };
-    let tab = |label: &'static str, key: &'static str, index: usize, to: Screen| {
+    let tab = |icon: &'static Icon, label: &'static str, key: &'static str, index: usize, to: Screen| {
         let on = active == index;
         el()
             .key(key)
             .role("tab")
             .label(label)
+            .help(label)
             .checked(on)
             .focusable(true)
-            .px(14.0)
-            .py(6.0)
-            .radius(6.0)
-            .fill(if on { t.card } else { Color::TRANSPARENT })
+            .size(38.0, 38.0)
+            .radius(19.0)
+            .center()
+            .fill(if on { tok::accent(0, dark) } else { Color::TRANSPARENT })
+            .hover(t.hover)
+            .press_scale(0.94)
             .on_press(move |s: &mut State| {
                 s.screen = to;
                 if to == Screen::Downloads {
                     s.downloaded = cache::downloaded_chapters();
                 }
             })
-            .child(
-                text(label)
-                    .font(type_::LABEL)
-                    .color(if on { t.text } else { t.text_secondary }),
-            )
+            .child(rune::icon(icon, 18.0).color(if on {
+                rune::oklch(0.99, 0.0, 0.0)
+            } else {
+                t.text_secondary
+            }))
     };
 
-    el()
-        .padding(2.0)
-        .radius(tok::radius::MD)
-        .fill(t.control_track)
-        .self_start()
-        .child(
-            row().gap(2.0)
-                .child(tab("Recent", "tab-recent", 0, Screen::Recent))
-                .child(tab("Library", "tab-library", 1, Screen::Library))
-                .child(tab("Explore", "tab-explore", 2, Screen::Explore))
-                .child(tab("Downloads", "tab-downloads", 3, Screen::Downloads))
-                .child(tab("Settings", "tab-settings", 4, Screen::Settings)),
-        )
+    col()
+        .items_center()
+        .gap(6.0)
+        .padding(6.0)
+        .radius(26.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(tab(&TAB_RECENT, "Recent", "tab-recent", 0, Screen::Recent))
+        .child(tab(&TAB_LIBRARY, "Library", "tab-library", 1, Screen::Library))
+        .child(tab(&TAB_EXPLORE, "Explore", "tab-explore", 2, Screen::Explore))
+        .child(tab(&TAB_DOWNLOADS, "Downloads", "tab-downloads", 3, Screen::Downloads))
+        .child(tab(&TAB_SETTINGS, "Settings", "tab-settings", 4, Screen::Settings))
 }
+
+/// Navigation icons, drawn on a 16-point grid and tinted by the tab.
+static TAB_RECENT: Icon = Icon {
+    name: "tab-recent",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M8 4.6V8L10.4 9.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static TAB_LIBRARY: Icon = Icon {
+    name: "tab-library",
+    view: 16.0,
+    body: r#"<path d="M3 2.75h7.1a1.3 1.3 0 0 1 1.3 1.3v9.2H4.3A1.3 1.3 0 0 1 3 11.95z" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linejoin="round"/><path d="M3 11.95a1.3 1.3 0 0 1 1.3-1.3H11.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
+static TAB_EXPLORE: Icon = Icon {
+    name: "tab-explore",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M10.2 5.8L9 9L5.8 10.2L7 7Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
+};
+
+static TAB_DOWNLOADS: Icon = Icon {
+    name: "tab-downloads",
+    view: 16.0,
+    body: r#"<path d="M8 2.75V9M5.5 6.75L8 9.25L10.5 6.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.1 10.9v1.9a.7.7 0 0 0 .7.7h8.4a.7.7 0 0 0 .7-.7v-1.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
+static TAB_SETTINGS: Icon = Icon {
+    name: "tab-settings",
+    view: 16.0,
+    body: r#"<path d="M2.6 4.6H13.4M2.6 8H13.4M2.6 11.4H13.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6.2" cy="4.6" r="1.5" fill="currentColor"/><circle cx="10.2" cy="8" r="1.5" fill="currentColor"/><circle cx="5.2" cy="11.4" r="1.5" fill="currentColor"/>"#,
+};
 
 /// A quiet chip used for secondary actions.
 fn small_chip(
@@ -1686,7 +1973,7 @@ fn recent(s: &State, dark: bool, t: &tok::Theme) -> El {
 fn library(s: &State, dark: bool, t: &tok::Theme) -> El {
     let cards = s.entries.iter().enumerate().map(|(i, e)| {
         let cover = s.readers.get(&i).map(|r| &r.cover).or_else(|| s.covers.get(&i)).filter(|p| p.size().0 > 0);
-        card(e, i, i == s.selected, dark, t, cover)
+        card(s, e, i, i == s.selected, dark, t, cover)
     });
 
     viewport(col().w_full().gap(10.0).children(cards))
@@ -1705,7 +1992,10 @@ fn explore(s: &State, t: &tok::Theme) -> El {
             format!("Search {} sites by name, host or kind", sources::len()),
             t.text_secondary,
         )
-        .on_edit(|s: &mut State| &mut s.query);
+        .on_edit(|s: &mut State| {
+            s.explore_scroll.set(0.0);
+            &mut s.query
+        });
 
     let search = el()
         .grow(1.0)
@@ -1726,14 +2016,20 @@ fn explore(s: &State, t: &tok::Theme) -> El {
                     "view-list".into(),
                     s.explore_view == ExploreView::List,
                     t,
-                    |s: &mut State| s.explore_view = ExploreView::List,
+                    |s: &mut State| {
+                        s.explore_view = ExploreView::List;
+                        s.explore_scroll.set(0.0);
+                    },
                 ))
                 .child(choice_chip(
                     "Icons",
                     "view-icons".into(),
                     s.explore_view == ExploreView::Grid,
                     t,
-                    |s: &mut State| s.explore_view = ExploreView::Grid,
+                    |s: &mut State| {
+                        s.explore_view = ExploreView::Grid;
+                        s.explore_scroll.set(0.0);
+                    },
                 )),
         );
 
@@ -1749,24 +2045,44 @@ fn explore(s: &State, t: &tok::Theme) -> El {
                 .py(4.0),
         );
     }
+    // Load icons for what is on screen (plus a screenful of buffer), not all 658 at once.
+    match s.explore_view {
+        ExploreView::Grid => {
+            let first = (s.explore_scroll.get().max(0.0) / 100.0) as usize;
+            let start = first.saturating_sub(2) * 7;
+            let end = (first + 10) * 7;
+            for site in found.iter().skip(start).take(end.saturating_sub(start)) {
+                s.favicons.ensure(&site.domain);
+            }
+        }
+        ExploreView::List => {
+            let first = (s.explore_scroll.get().max(0.0) / 50.0) as usize;
+            let start = first.saturating_sub(10);
+            for site in found.iter().skip(start).take(60) {
+                s.favicons.ensure(&site.domain);
+            }
+        }
+    }
+
     stack = match s.explore_view {
-        ExploreView::List => stack.children(found.iter().map(|site| source_row(site, t))),
+        ExploreView::List => stack.children(found.iter().map(|site| source_row(s, site, t))),
         ExploreView::Grid => {
             let tiles = found.chunks(7).map(|chunk| {
                 row()
                     .w_full()
                     .gap(8.0)
-                    .children(chunk.iter().map(|site| source_tile(site, t)))
+                    .children(chunk.iter().map(|site| source_tile(s, site, t)))
             });
             stack.child(col().w_full().gap(8.0).children(tiles))
         }
     };
 
-    viewport(stack)
+    let scroll = s.explore_scroll.clone();
+    viewport(stack).on_scroll_offset(move |at| scroll.set(at.offset[1]))
 }
 
-/// One tile of the icon grid: the badge, then the site's name under it.
-fn source_tile(site: &'static sources::Site, t: &tok::Theme) -> El {
+/// One tile of the icon grid: the favicon, then the site's name under it.
+fn source_tile(s: &State, site: &'static sources::Site, t: &tok::Theme) -> El {
     let domain: &'static str = site.domain.as_str();
     col()
         .key(format!("tile-{}", site.name))
@@ -1784,7 +2100,7 @@ fn source_tile(site: &'static sources::Site, t: &tok::Theme) -> El {
             s.screen = Screen::Source(domain);
             s.load(domain);
         })
-        .child(initial_badge(&site.title, 40.0, t))
+        .child(site_badge(s, site, 40.0, t))
         .child(
             text(site.title.as_str())
                 .font(tok::TextStyle::new(11.0, 500.0))
@@ -1794,8 +2110,8 @@ fn source_tile(site: &'static sources::Site, t: &tok::Theme) -> El {
         )
 }
 
-/// One row of the catalog: badge, name, host, kind and locale. Pressing opens the site.
-fn source_row(site: &'static sources::Site, t: &tok::Theme) -> El {
+/// One row of the catalog: favicon, name, host, kind and locale. Pressing opens the site.
+fn source_row(s: &State, site: &'static sources::Site, t: &tok::Theme) -> El {
     let domain: &'static str = site.domain.as_str();
     let mut tag = site.kind_label().to_string();
     if !site.locale.is_empty() {
@@ -1819,7 +2135,7 @@ fn source_row(site: &'static sources::Site, t: &tok::Theme) -> El {
             s.screen = Screen::Source(domain);
             s.load(domain);
         })
-        .child(initial_badge(&site.title, 22.0, t))
+        .child(site_badge(s, site, 22.0, t))
         .child(
             text(site.title.as_str())
                 .font(tok::TextStyle::new(13.0, 500.0))
@@ -1886,7 +2202,7 @@ fn entry(s: &State, index: usize, dark: bool, t: &tok::Theme) -> El {
     let source_line = row()
         .items_center()
         .gap(7.0)
-        .child(initial_badge(e.source.name, 18.0, t))
+        .child(host_badge(s, e.source.host, e.source.name, 18.0, t))
         .child(text(e.source.name).font(type_::LABEL).color(t.text))
         .child(
             text(e.source.host)
@@ -2008,18 +2324,36 @@ fn chapters(s: &State, index: usize, t: &tok::Theme) -> El {
             let download = row()
                 .w_full()
                 .items_center()
-                .gap(6.0)
+                .gap(8.0)
                 .child(
-                    text("Download next")
+                    text("Download")
                         .font(tok::TextStyle::new(11.5, 500.0))
                         .color(t.text_secondary),
                 )
-                .child(download_chip("1", 1, index, t))
-                .child(download_chip("5", 5, index, t))
-                .child(download_chip("10", 10, index, t))
-                .child(download_chip("All", 0, index, t));
+                .child(
+                    el()
+                        .key("download-range-open")
+                        .role("button")
+                        .label("Choose a chapter range to download")
+                        .focusable(true)
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(tok::radius::SM)
+                        .fill(t.control_track)
+                        .hover(t.hover)
+                        .press_scale(0.97)
+                        .on_press(move |s: &mut State| s.open_range(index))
+                        .child(
+                            text("Choose chapters…")
+                                .font(tok::TextStyle::new(11.5, 600.0))
+                                .color(t.text),
+                        ),
+                );
 
             let mut stack = col().w_full().gap(6.0).child(header).child(download);
+            if let Some(range) = s.range.as_ref().filter(|r| r.entry == index) {
+                stack = stack.child(range_panel(range, series, t));
+            }
             if let Some(d) = s.downloads.get(&index) {
                 stack = stack.child(text(progress_line(d)).font(type_::BODY).color(t.text_secondary));
             }
@@ -2051,27 +2385,146 @@ fn progress_line(d: &Downloads) -> String {
     )
 }
 
-/// "Download 5 chapters" (0 = all of them).
-fn download_chip(label: &'static str, count: usize, index: usize, t: &tok::Theme) -> El {
-    el()
-        .key(format!("download-{label}"))
+/// The range picker: two chapter numbers, presets, a live count and the download action.
+fn range_panel(range: &RangePicker, series: &scrape::Series, t: &tok::Theme) -> El {
+    let entry = range.entry;
+    let field = |edit: &TextEdit, key: &'static str, placeholder: &'static str| {
+        el()
+            .w(96.0)
+            .padding(8.0)
+            .radius(tok::radius::SM)
+            .fill(t.control_track)
+            .border(1.0, t.card_border)
+            .child(
+                text_input(edit, type_::BODY.lh(20.0))
+                    .key(key)
+                    .single_line()
+                    .w_full()
+                    .color(t.text)
+                    .placeholder(placeholder, t.text_secondary)
+                    .on_edit(move |s: &mut State| {
+                        let picker = s.range.as_mut().expect("the range panel is open");
+                        match key {
+                            "range-from" => &mut picker.from,
+                            _ => &mut picker.to,
+                        }
+                    }),
+            )
+    };
+
+    let bounds = match (parse_number(&range.from.text), parse_number(&range.to.text)) {
+        (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
+        _ => None,
+    };
+    let count = bounds
+        .map(|(from, to)| chapters_in_range(series, from, to).len())
+        .unwrap_or(0);
+    let summary = match bounds {
+        Some((from, to)) => format!(
+            "{} → {} · {} chapter{}",
+            number_label(from),
+            number_label(to),
+            count,
+            if count == 1 { "" } else { "s" }
+        ),
+        None => "Type chapter numbers".to_string(),
+    };
+
+    let preset = |label: &'static str, key: &'static str, what: RangePreset| {
+        el()
+            .key(key)
+            .role("button")
+            .label(format!("Fill {label}"))
+            .focusable(true)
+            .px(8.0)
+            .py(4.0)
+            .radius(tok::radius::SM)
+            .fill(t.control_track)
+            .hover(t.hover)
+            .press_scale(0.97)
+            .on_press(move |s: &mut State| s.fill_range(entry, what))
+            .child(
+                text(label)
+                    .font(tok::TextStyle::new(10.5, 500.0))
+                    .color(t.text_secondary),
+            )
+    };
+
+    let cancel = el()
+        .key("range-cancel")
         .role("button")
-        .label(if count == 1 {
-            "Download 1 chapter".to_string()
-        } else {
-            format!("Download {label} chapters")
-        })
+        .label("Cancel")
         .focusable(true)
-        .px(10.0)
+        .px(12.0)
         .py(5.0)
         .radius(tok::radius::SM)
         .fill(t.control_track)
         .hover(t.hover)
         .press_scale(0.97)
-        .on_press(move |s: &mut State| {
-            s.download(index, if count == 0 { None } else { Some(count) });
-        })
-        .child(text(label).font(tok::TextStyle::new(11.5, 600.0)).color(t.text))
+        .on_press(|s: &mut State| s.range = None)
+        .child(text("Cancel").font(tok::TextStyle::new(11.5, 600.0)).color(t.text));
+
+    let enabled = count > 0;
+    let download = el()
+        .key("range-download")
+        .role("button")
+        .label("Download this range")
+        .focusable(true)
+        .px(12.0)
+        .py(5.0)
+        .radius(tok::radius::SM)
+        .fill(if enabled { tok::accent(0, true) } else { t.control_track })
+        .hover(t.hover)
+        .press_scale(0.97)
+        .on_press(move |s: &mut State| s.download_range(entry))
+        .child(
+            text("Download range")
+                .font(tok::TextStyle::new(11.5, 600.0))
+                .color(if enabled {
+                    rune::oklch(0.99, 0.0, 0.0)
+                } else {
+                    t.text_secondary
+                }),
+        );
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .padding(12.0)
+        .radius(tok::radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("Download a range")
+                        .font(tok::TextStyle::new(13.0, 600.0))
+                        .color(t.text),
+                )
+                .child(text(summary).font(type_::BODY).color(t.text_secondary))
+                .child(el().grow(1.0))
+                .child(preset("Next 5", "range-next-5", RangePreset::Next(5)))
+                .child(preset("Next 10", "range-next-10", RangePreset::Next(10)))
+                .child(preset("Unread", "range-unread", RangePreset::Unread))
+                .child(preset("All", "range-all", RangePreset::All)),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(36.0)
+                .items_center()
+                .gap(8.0)
+                .child(text("From").font(type_::LABEL).color(t.text_secondary))
+                .child(field(&range.from, "range-from", "100"))
+                .child(text("to").font(type_::LABEL).color(t.text_secondary))
+                .child(field(&range.to, "range-to", "120"))
+                .child(el().grow(1.0))
+                .child(cancel)
+                .child(download),
+        )
 }
 
 /// One chapter: press to read it — from the week's cache when it is there, else streamed from the
@@ -2246,8 +2699,12 @@ fn webtoon_strip(
 }
 
 /// A site page: what the scraper (or the catalog) knows about it.
-fn source(s: &State, domain: &'static str, t: &tok::Theme) -> El {    let site = sources::by_domain(domain);
+fn source(s: &State, domain: &'static str, t: &tok::Theme) -> El {
+    let site = sources::by_domain(domain);
     let title = site.map(|x| x.title.as_str()).unwrap_or(domain);
+    if let Some(site) = site {
+        s.favicons.ensure(&site.domain);
+    }
     let mut meta = domain.to_string();
     if let Some(site) = site {
         meta.push_str(" · ");
@@ -2262,7 +2719,10 @@ fn source(s: &State, domain: &'static str, t: &tok::Theme) -> El {    let site =
         .w_full()
         .items_center()
         .gap(14.0)
-        .child(initial_badge(title, 40.0, t))
+        .child(match site {
+            Some(site) => site_badge(s, site, 40.0, t),
+            None => initial_badge(title, 40.0, t),
+        })
         .child(
             col().gap(3.0).grow(1.0).min_w(0.0)
                 .child(text(title).font(tok::TextStyle::new(20.0, 600.0)).color(t.text))
@@ -2411,6 +2871,30 @@ fn initial_badge(name: &str, size: f32, t: &tok::Theme) -> El {
         )
 }
 
+/// A site's favicon on a light tile, falling back to its initial while it loads (or if it has
+/// none). Favicons are square-ish and often transparent, so the tile gives them a neutral field.
+fn site_badge(s: &State, site: &sources::Site, size: f32, t: &tok::Theme) -> El {
+    host_badge(s, &site.domain, &site.title, size, t)
+}
+
+/// The same badge for a host the app knows by name alone (an entry's source, say).
+fn host_badge(s: &State, host: &str, name: &str, size: f32, t: &tok::Theme) -> El {
+    if !host.is_empty() {
+        s.favicons.ensure(host);
+        if let Some(pixels) = s.favicons.icon(host) {
+            if pixels.size().0 > 0 {
+                return el()
+                    .size(size, size)
+                    .radius(size * 0.24)
+                    .padding(size * 0.11)
+                    .fill(rune::oklch(0.98, 0.0, 0.0))
+                    .child(el().w_full().h_full().pixels_fit(&pixels, SurfaceFit::Fit));
+            }
+        }
+    }
+    initial_badge(name, size, t)
+}
+
 /// A pill of muted text.
 fn chip(label: String, t: &tok::Theme) -> El {
     el()
@@ -2490,6 +2974,7 @@ fn kind_summary() -> String {
 
 /// One library card: cover thumbnail, title, short description, and where it came from.
 fn card(
+    s: &State,
     e: &Entry,
     index: usize,
     selected: bool,
@@ -2522,7 +3007,7 @@ fn card(
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(initial_badge(e.source.name, 16.0, t))
+        .child(host_badge(s, e.source.host, e.source.name, 16.0, t))
         .child(text(e.source.name).font(type_::LABEL).color(t.text))
         // A host the catalog knows is tinted: it's a site the tracker can pull from.
         .child(
@@ -2732,7 +3217,7 @@ fn settings(s: &State, t: &tok::Theme) -> El {
             ))
             .child(row_of(
                 "Default download",
-                "How many unread chapters the Download button takes.",
+                "How many unread chapters a new download range starts with.",
                 count,
             ))
             .child(
@@ -3157,8 +3642,7 @@ fn scene_explore_grid(s: &mut State) {
 
 fn scene_entry(s: &mut State) {
     s.screen = Screen::Entry(1);
-    let title = "The Survival Story of the Sword King in Another World";
-    let cover = Pixels::new();
+    let title = "The Survival Story of the Sword King in Another World";    let cover = Pixels::new();
     // A snapshot uses the cached cover when the ignored live test has fetched it.
     if let Some(bytes) = cache::load_cover("demonicscans.org", title) {
         show_cover(&cover, &bytes);
@@ -3180,6 +3664,12 @@ fn scene_entry(s: &mut State) {
             })),
         },
     );
+}
+
+/// The entry screen with the download range picker open.
+fn scene_entry_range(s: &mut State) {
+    scene_entry(s);
+    s.open_range(1);
 }
 
 fn scene_explore(s: &mut State) {
@@ -3304,6 +3794,7 @@ fn main() {
             ("explore-grid", scene_explore_grid),
             ("light", scene_light),
             ("entry", scene_entry),
+            ("entry-range", scene_entry_range),
             ("explore", scene_explore),
             ("explore-search", scene_explore_search),
             ("source", scene_source),
@@ -3555,6 +4046,21 @@ mod tests {
     }
 
     #[test]
+    fn the_tabs_are_a_vertical_icon_rail() {
+        let rt = runtime();
+        let recent = rt.find("tab-recent").expect("Recent is on the rail");
+        let settings = rt.find("tab-settings").expect("Settings is on the rail");
+        assert!(
+            settings.1 > recent.1 + 100.0,
+            "the tabs run down the side: {recent:?} -> {settings:?}"
+        );
+        assert!(
+            (settings.0 - recent.0).abs() < 1.0,
+            "and share a column: {recent:?} vs {settings:?}"
+        );
+    }
+
+    #[test]
     fn the_settings_screen_lists_its_defaults() {
         let mut rt = runtime();
         press(&mut rt, "tab-settings");
@@ -3647,6 +4153,109 @@ mod tests {
             "the watermark skips what is already read"
         );
         assert!(unread_chapters(&series, Some(232.0)).is_empty(), "everything is read");
+    }
+
+    #[test]
+    fn the_range_picker_starts_at_the_next_unread_chapter() {
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_range(1);
+        let range = state.range.as_ref().expect("the picker opens");
+        assert_eq!(range.from.text, "228");
+        assert_eq!(range.to.text, "232", "five unread chapters fit the default");
+
+        state.read_marks.push(ReadMark {
+            title: state.entries[1].title.to_string(),
+            host: state.entries[1].source.host.to_string(),
+            through: 230.0,
+            chapter: 2,
+        });
+        state.open_range(1);
+        let range = state.range.as_ref().expect("the picker reopens");
+        assert_eq!(range.from.text, "231", "after the watermark");
+        assert_eq!(range.to.text, "232");
+    }
+
+    #[test]
+    fn a_typed_range_picks_every_chapter_between_its_numbers() {
+        let series = fake_series();
+        let picked: Vec<&str> = chapters_in_range(&series, 229.0, 231.0)
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect();
+        assert_eq!(picked, ["Chapter 231", "Chapter 230", "Chapter 229"]);
+        assert_eq!(chapters_in_range(&series, 230.0, 230.0).len(), 1);
+        assert!(chapters_in_range(&series, 300.0, 400.0).is_empty());
+        assert_eq!(parse_number(" Chapter 230 "), Some(230.0));
+        assert_eq!(parse_number("230.5"), Some(230.5));
+        assert_eq!(parse_number("soon"), None);
+    }
+
+    #[test]
+    fn the_entry_offers_a_download_range_panel() {        let mut state = State::new(None);
+        scene_entry(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (900.0, 720.0),
+            Env { system_dark: true, scale: 2.0 },
+        );
+        rt.frame(0.0);
+        press(&mut rt, "download-range-open");
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        for key in [
+            "range-from",
+            "range-to",
+            "range-next-5",
+            "range-next-10",
+            "range-unread",
+            "range-all",
+            "range-download",
+            "range-cancel",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is in the range panel");
+        }
+
+        // The preset fills the two fields.
+        press(&mut rt, "range-all");
+        let range = rt.state.range.as_ref().expect("the picker is open");
+        assert_eq!(range.from.text, "228");
+        assert_eq!(range.to.text, "232");
+
+        // Downloading the range closes the panel (headless: the batch itself cannot run).
+        press(&mut rt, "range-download");
+        assert!(rt.state.range.is_none());
+        assert!(rt.find("range-from").is_none());
+    }
+
+    #[test]
+    fn the_favicon_cache_decodes_a_site_icon_from_disk() {
+        let _guard = cache_guard();
+        let host = "favicon-test.invalid";
+        cache::forget_favicon(host);
+        let image = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 40, 80, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        cache::save_favicon(host, &png);
+        let store = FaviconCache::new(None);
+        let pixels = store.icon(host).expect("the icon loads from disk");
+        assert_eq!(pixels.size(), (16, 16));
+        cache::forget_favicon(host);
+    }
+
+    #[test]
+    #[ignore]
+    fn fetches_a_real_site_favicon() {
+        let _guard = cache_guard();
+        let host = "demonicscans.org";
+        let bytes = fetch_favicon(host).expect("the site has an icon");
+        assert!(cache::load_favicon(host).is_some(), "saved for next time");
+        let (w, h, _) = scrape::rgba_from_bytes(&bytes).expect("decodes");
+        assert!(w >= 16 && h >= 16, "got {w}x{h}");
     }
 
     #[test]

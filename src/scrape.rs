@@ -214,6 +214,20 @@ fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Downloads an image that isn't tied to a site (favicons and similar), without a referer.
+pub fn icon_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    ureq::get(&encode_url(url))
+        .set("User-Agent", "otaku-tracker/0.1 (+personal library)")
+        .timeout(std::time::Duration::from_secs(6))
+        .call()
+        .map_err(|e| describe(&e))?
+        .into_reader()
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read the image: {e}"))?;
+    Ok(buf)
+}
+
 /// Percent-encodes the spaces and non-ASCII bytes of a URL path, leaving the structure intact.
 fn encode_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len() + 8);

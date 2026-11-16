@@ -53,8 +53,9 @@ downloaded it.
 
 ## Screens
 
-Five tabs, top left — **Recent**, **Library**, **Explore**, **Downloads**, **Settings** — with the
-settings chip and the appearance toggle on the right.
+A floating vertical rail of icons on the left — **Recent**, **Library**, **Explore**, **Downloads**,
+**Settings** — a rounded card a small step in from the window edge, with the settings chip and the
+appearance toggle at the top right of the content.
 
 **Recent** — where you left off: one row per series in progress (cover, chapter, page), pressing it
 resumes at that page. Progress is written to the cache folder as you read.
@@ -65,22 +66,23 @@ description, where it came from, **Open on site**, and — for a source with a s
 
 **Read** opens any chapter, downloaded or not. The reader first fetches the chapter's page list,
 then streams the images one at a time as you reach them, writing each page to the local cache; a
-chapter fetched this way is kept for a week and fetched again once it is older. **Download** takes 1,
-5, 10 or all of the chapters after your read watermark: everything at or below the latest chapter
-you reached counts as read (rows below it are dimmed and say **Re-read**), so a download picks up at
-the next unread chapter in reading order and keeps walking forward. Page images are fetched four at
-a time on worker threads, written under the local cache, and the progress line counts chapters and
-pages. One batch runs per entry (a second press is ignored while it runs), so progress never
-restarts mid-batch. Explicit downloads are kept until deleted. The reader offers three layouts:
-**Manga** (one whole page, right to left), **Comic** (one whole page, left to right) and **Webtoon**
-(the default): every page of the chapter in one continuous vertical scroll. Each page is a box of its
-real proportions with a Page N - loading... placeholder, so the scroll length is right before
-anything decodes and you can see what is still coming. The strip is a clipped box whose content the
-app positions itself: wheel deltas, the **Scroll up** / **Scroll down** buttons and Up/Down/Page
-keys move an offset (clamped to the content), and the page at that offset is what queues the next
-eight pages, fetched and decoded one at a time. Pages more than fifteen behind are released. Arrow
-keys turn pages, `Left` is next in manga mode, and `Escape` closes the reader. **Refresh** re-reads
-the series from the site.
+chapter fetched this way is kept for a week and fetched again once it is older. **Choose chapters…**
+opens the download range panel: type a **From** and **To** chapter number (in either order), with
+**Next 5**, **Next 10**, **Unread** and **All** presets, a live count of the chapters the range
+covers, and **Cancel** / **Download range**. Everything at or below your read watermark counts as
+read (rows below it are dimmed and say **Re-read**), so the **Unread** preset starts at the next
+chapter you have not reached. Page images are fetched four at a time on worker threads, written
+under the local cache, and the progress line counts chapters and pages. One batch runs per entry (a
+second press is ignored while it runs), so progress never restarts mid-batch. Explicit downloads are
+kept until deleted. The reader offers three layouts: **Manga** (one whole page, right to left),
+**Comic** (one whole page, left to right) and **Webtoon** (the default): every page of the chapter in
+one continuous vertical scroll. Each page is a box of its real proportions with a Page N - loading...
+placeholder, so the scroll length is right before anything decodes and you can see what is still
+coming. The strip is a clipped box whose content the app positions itself: wheel deltas, the **Scroll
+up** / **Scroll down** buttons and Up/Down/Page keys move an offset (clamped to the content), and the
+page at that offset is what queues the next eight pages, fetched and decoded one at a time. Pages
+more than fifteen behind are released. Arrow keys turn pages, `Left` is next in manga mode, and
+`Escape` closes the reader. **Refresh** re-reads the series from the site.
 
 Reading is its own full-window mode: the app's tabs, header and settings are hidden, and the page sits
 on a dark backdrop with a **‹** back bubble top-left and a floating rail of round buttons on the right
@@ -90,8 +92,11 @@ to 300%, and **1:1** shows the page at its own pixel size for full detail. The s
 as a fraction of the strip, so zooming in or out holds your place.
 
 **Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog, in two
-display forms: a **List** of rows, or **Icons** — a grid of badges with the name underneath.
-Pressing a site opens its page:
+display forms: a **List** of rows, or **Icons** — a grid of site favicons with the name underneath.
+Each site's `/favicon.ico` (or a 64 px copy from Google's favicon service) is fetched by one of four
+workers, cached under `favicons/`, and shown as it lands; a letter stands in until then. Only the
+icons on screen (plus a screenful of buffer) are fetched, so scrolling the catalog doesn't request
+all 658 at once. Pressing a site opens its page:
 
 - With a scraper (DemonicScans today) it fetches the site's **latest updates** on a worker thread
   and lists them — title, newest chapter, and a press to open the series on the site. Retry is
@@ -104,12 +109,9 @@ row and a press to read it. The header totals what the cache holds.
 **Settings** — the defaults every screen starts from: appearance (auto/dark/light), reading layout,
 default download count, and the cache folder with its size. Saved to the cache folder.
 
-Site badges are initial letters for now (the catalogs carry no icon URLs); real favicons are a
-follow-up.
-
-Scenes live in `main()`'s `AppSpec`: one per screen, so `recent`, `downloads`, `settings` and
-`explore-grid` all render headlessly. `source` fakes its page so snapshots don't depend on the
-network, and `entry` uses the cached cover when the live test has downloaded it.
+Scenes live in `main()`'s `AppSpec`: one per screen, so `recent`, `downloads`, `settings`,
+`explore-grid` and `entry-range` all render headlessly. `source` fakes its page so snapshots don't
+depend on the network, and `entry` uses the cached cover when the live test has downloaded it.
 
 ## What's on screen
 
@@ -117,9 +119,9 @@ The card is the unit everything else is built from:
 
 - **Thumbnail** — the manual cover / volume art, a tinted placeholder for now (`cover_mark`).
 - **Title** and a **short description** (two lines, truncated).
-- **Source** — the site's icon stand-in, its name, and its host, e.g. `MangaDex · mangadex.org`.
-  Manual entries say `Added by hand` instead. A host the source catalog knows is tinted (MangaDex
-  above); a free-form one stays muted.
+- **Source** — the site's favicon (a letter until it loads), its name, and its host, e.g. `MangaDex
+  · mangadex.org`. Manual entries say `Added by hand` instead. A host the source catalog knows is
+  tinted (MangaDex above); a free-form one stays muted.
 - **Media** — Anime / Manga / Manhwa / Manual, which also picks the cover tint.
 
 The four demo entries: Frieren (Crunchyroll, free-form), *The Survival Story of the Sword King in
@@ -185,6 +187,7 @@ which can be written from that thread and wakes the window itself.
 %LOCALAPPDATA%\otaku-tracker\cache\read\*.json                  the read watermark per series
 %LOCALAPPDATA%\otaku-tracker\cache\series\<hash>.json           parsed series (cover URL, chapters)
 %LOCALAPPDATA%\otaku-tracker\cache\covers\<hash>.img            the cover image, as downloaded
+%LOCALAPPDATA%\otaku-tracker\cache\favicons\<hash>.img          a site's favicon, as downloaded
 %LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\index.json   page files + their pixel sizes
 %LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\pages\*.img  the page images, as downloaded
 ```

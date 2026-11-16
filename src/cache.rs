@@ -89,6 +89,30 @@ pub fn forget(domain: &str, title: &str) {
     let _ = std::fs::remove_file(cover_path(domain, title));
 }
 
+fn favicon_path(host: &str) -> PathBuf {
+    dir().join("favicons").join(format!("{}.img", hash(host)))
+}
+
+/// A site's icon, as downloaded (PNG, ICO or whatever the site serves).
+pub fn load_favicon(host: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(favicon_path(host)).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+pub fn save_favicon(host: &str, bytes: &[u8]) {
+    let path = favicon_path(host);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, bytes);
+}
+
+/// Forgets a cached favicon, so the next load fetches it again.
+#[allow(dead_code)]
+pub fn forget_favicon(host: &str) {
+    let _ = std::fs::remove_file(favicon_path(host));
+}
+
 /// Where the cache lives, for the "cached locally" line in the UI.
 pub fn location() -> PathBuf {
     dir()
@@ -273,6 +297,7 @@ pub fn load_fresh_chapter(url: &str) -> Option<CachedChapter> {
     chapter.is_fresh().then_some(chapter)
 }
 
+#[allow(dead_code)] // handy when filtering chapters by what is already cached
 pub fn has_fresh_chapter(url: &str) -> bool {
     load_fresh_chapter(url).is_some()
 }
