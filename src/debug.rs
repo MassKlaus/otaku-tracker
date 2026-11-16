@@ -15,7 +15,8 @@ use rune::AppHandle;
 use serde_json::{Value, json};
 
 use crate::{
-    ReadMode, ReadState, Reader, ReadingStatus, Screen, State, ZoomMode, cache, chapter_number,
+    ReadMode, ReadState, Reader, ReadingStatus, Screen, State, ZoomMode, anchor_offset, cache,
+    chapter_number,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -137,6 +138,8 @@ fn handle_http(stream: &mut TcpStream, handle: &AppHandle<State>) -> std::io::Re
         ("GET", "/log") => json!({"ok": true, "lines": tail_log(query)}),
         ("POST", "/goto") => goto(handle, &body),
         ("POST", "/open") => open(handle, &body),
+        ("POST", "/turn") => turn(handle, &body),
+        ("POST", "/scroll") => scroll(handle, &body),
         ("POST", "/retry-page") => retry_page(handle, &body),
         ("POST", "/clear-chapter") => clear_chapter(handle, &body),
         ("POST", "/download-range") => download_range(handle, &body),
@@ -218,8 +221,25 @@ fn open(handle: &AppHandle<State>, body: &Value) -> Value {
     .unwrap_or_else(not_in_time)
 }
 
-fn retry_page(handle: &AppHandle<State>, body: &Value) -> Value {
-    let asked = body["page"].as_u64().map(|p| p as usize);
+fn turn(handle: &AppHandle<State>, body: &Value) -> Value {
+    let delta = body["delta"].as_i64().unwrap_or(1) as isize;
+    with_state(handle, move |s| {
+        s.turn_chapter(delta);
+        json!({"ok": true, "state": state_json(s)})
+    })
+    .unwrap_or_else(not_in_time)
+}
+
+fn scroll(handle: &AppHandle<State>, body: &Value) -> Value {
+    let dy = body["dy"].as_f64().unwrap_or(0.0) as f32;
+    with_state(handle, move |s| {
+        crate::scroll_by(s, dy);
+        json!({"ok": true, "state": state_json(s)})
+    })
+    .unwrap_or_else(not_in_time)
+}
+
+fn retry_page(handle: &AppHandle<State>, body: &Value) -> Value {    let asked = body["page"].as_u64().map(|p| p as usize);
     with_state(handle, move |s| {
         let page = asked.or_else(|| {
             s.reading.as_ref().map(|r| {
@@ -469,11 +489,13 @@ pub(crate) fn state_json(s: &State) -> Value {
             "chapter": reading.chapter,
             "page": reading.page,
             "scroll_page": reading.scroll_page.get(),
+            "scroll_y": reading.scroll_y.get(),
             "page_count": reading.page_count,
             "status": status,
             "error": reading.page_error,
             "scroll_frac": s.scroll_frac.get(),
             "scroll_max": s.scroll_max.get(),
+            "offset": anchor_offset(reading, s.strip_width.get().max(1.0)),
             "pages": pages,
         })
     });

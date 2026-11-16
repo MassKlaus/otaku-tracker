@@ -74,15 +74,20 @@ read (rows below it are dimmed and say **Re-read**), so the **Unread** preset st
 chapter you have not reached. Page images are fetched four at a time on worker threads, written
 under the local cache, and the progress line counts chapters and pages. One batch runs per entry (a
 second press is ignored while it runs), so progress never restarts mid-batch. Explicit downloads are
-kept until deleted. The reader offers three layouts: **Manga** (one whole page, right to left),
+kept until deleted. **Chapter next/previous follow reading order** (lowest chapter number first),
+not the site's newest-first list order, and a downloaded next chapter opens from its cache instead
+of the network. The reader offers three layouts: **Manga** (one whole page, right to left),
 **Comic** (one whole page, left to right) and **Webtoon** (the default): every page of the chapter in
 one continuous vertical scroll. Each page is a box of its real proportions with a Page N - loading...
 placeholder, so the scroll length is right before anything decodes and you can see what is still
 coming. The strip is a clipped box whose content the app positions itself: wheel deltas, the **Scroll
 up** / **Scroll down** buttons and Up/Down/Page keys move an offset (clamped to the content), and the
-page at that offset is what queues the next eight pages, fetched and decoded one at a time. Pages
-more than fifteen behind are released. Arrow keys turn pages, `Left` is next in manga mode, and
-`Escape` closes the reader. **Refresh** re-reads the series from the site.
+page at that offset is what queues the next eight pages, fetched and decoded one at a time. The
+scroll position is anchored to the page under the top edge and the **same row in that page's own
+pixels**, so when a streamed page's real height arrives the viewport stays on the same part of the
+image instead of jumping; it is recalculated instantly, with no animation. Pages more than fifteen
+behind are released. Arrow keys turn pages, `Left` is next in manga mode, and `Escape` closes the
+reader. **Refresh** re-reads the series from the site.
 
 Reading is its own full-window mode: the app's tabs, header and settings are hidden, and the page sits
 on a dark backdrop with a **‹** back bubble top-left and a floating rail of round buttons on the right
@@ -130,6 +135,8 @@ rest of the chapter — the reader marks it failed and moves on.
 | `GET /log?n=200` | The last N log events, as JSON |
 | `POST /goto {"screen":"library"}` | `recent`, `library`, `explore`, `downloads`, `settings`, or `entry` with `"entry":1` |
 | `POST /open {"entry":1,"chapter":294}` | Opens a chapter by number (or `"index":3`), optionally `"page":0` |
+| `POST /turn {"delta":1}` | Next chapter in reading order (`-1` previous) |
+| `POST /scroll {"dy":300}` | Scroll the webtoon strip by points |
 | `POST /retry-page {"page":0}` | Forgets a failed page and asks for it again |
 | `POST /clear-chapter` | Clears the open chapter's cache and reads it again; or pass `"entry"` + `"chapter"` |
 | `POST /download-range {"entry":1,"from":294,"to":300}` | Starts a range download |

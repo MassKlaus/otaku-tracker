@@ -367,6 +367,10 @@ struct Reading {
     preload: Option<std::sync::mpsc::Sender<(usize, PagePixels)>>,
     /// The page at the top of the viewport, from the layout each build: the scroll position.
     scroll_page: std::cell::Cell<usize>,
+    /// How far down that page the viewport starts, in the page image's own pixels. Keeping this
+    /// in image pixels (not a fraction) is what stops the viewport moving when a streamed page's
+    /// real height arrives: the same part of the image stays under the top edge.
+    scroll_y: std::cell::Cell<f32>,
     /// The page the view last queued around, so a build only queues when the scroll crosses one.
     requested_from: std::cell::Cell<usize>,
     /// Whether the page list is still on its way, ready, or failed.
@@ -397,6 +401,7 @@ impl Reading {
             page_error: None,
             preload: None,
             scroll_page: std::cell::Cell::new(0),
+            scroll_y: std::cell::Cell::new(0.0),
             requested_from: std::cell::Cell::new(usize::MAX),
             status: ReadingStatus::Loading,
             resume_page: 0,
@@ -553,6 +558,8 @@ struct State {
     /// How far down the strip we are, as a fraction of its scrollable length, so a zoom or a
     /// layout switch keeps the same place.
     scroll_frac: std::cell::Cell<f32>,
+    /// The width the webtoon strip was last laid out at, for turning wheel steps into pixels.
+    strip_width: std::cell::Cell<f32>,
     /// The scrollable length in points, set by each build.
     scroll_max: std::cell::Cell<f32>,
     /// Reading zoom in focus mode: a fraction of the window, or the image's own pixel size.
@@ -651,6 +658,7 @@ impl State {
             read_marks,
             downloaded,
             scroll_frac: std::cell::Cell::new(0.0),
+            strip_width: std::cell::Cell::new(560.0),
             scroll_max: std::cell::Cell::new(0.0),
             zoom: ZoomMode::Factor(1.0),
             handle,
@@ -1125,6 +1133,7 @@ impl State {
             page_error: None,
             preload: Some(preload),
             scroll_page: std::cell::Cell::new(start_page),
+            scroll_y: std::cell::Cell::new(0.0),
             requested_from: std::cell::Cell::new(usize::MAX),
             status: ReadingStatus::Ready,
             resume_page: start_page,
@@ -1411,6 +1420,7 @@ impl State {
             page_error: None,
             preload,
             scroll_page: std::cell::Cell::new(resume),
+            scroll_y: std::cell::Cell::new(0.0),
             requested_from: std::cell::Cell::new(usize::MAX),
             status: ReadingStatus::Ready,
             resume_page: resume,
@@ -1566,11 +1576,26 @@ impl State {
     }
 
     /// Switches to the next or previous downloaded chapter.
+    /// Switches to the next or previous chapter in reading order. The sites list newest first, so
+    /// the index step is not the reading step: sort by chapter number and move through that.
     fn turn_chapter(&mut self, delta: isize) {
         let Some(reading) = &self.reading else { return };
         let (entry, chapter) = (reading.entry, reading.chapter);
-        let next = (chapter as isize + delta).max(0) as usize;
-        self.open_chapter(entry, next);
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&entry) else {
+            return;
+        };
+        let mut order: Vec<usize> = (0..series.chapters.len()).collect();
+        order.sort_by(|a, b| {
+            let key = |index: &usize| {
+                chapter_number(&series.chapters[*index].label).unwrap_or(f64::MAX)
+            };
+            key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let Some(position) = order.iter().position(|index| *index == chapter) else {
+            return;
+        };
+        let next = (position as isize + delta).clamp(0, order.len() as isize - 1) as usize;
+        self.open_chapter(entry, order[next]);
     }
 
     /// Opens an entry, and starts reading its chapters when the source has a scraper.
@@ -2845,26 +2870,88 @@ fn chapter_row(
 /// Webtoon layout: every page of the chapter, stacked, scrolling continuously. Each page is a box
 /// of its real proportions holding a placeholder until its image is decoded, so the scroll length
 /// is right before anything loads and you can see what's still coming.
-/// Which page sits at the top of the strip when it is scrolled by `offset` points.
-fn page_at_offset(sizes: &[(u32, u32)], offset: f32, width: f32) -> usize {
+/// A page's native size, or the placeholder while a streamed page's size is still unknown.
+fn page_size(size: Option<&(u32, u32)>) -> (u32, u32) {
+    match size {
+        Some((w, h)) if *w > 0 && *h > 0 => (*w, *h),
+        _ => (800, 1200),
+    }
+}
+
+/// How tall a page is on screen at a given strip width.
+fn display_height(size: &(u32, u32), width: f32) -> f32 {
+    let (w, h) = page_size(Some(size));
+    width * h as f32 / w as f32
+}
+
+/// The page at the top of the strip and how far down it the viewport starts, in the page's own
+/// pixels, when the strip is scrolled by `offset` points.
+fn page_at_offset_ex(sizes: &[(u32, u32)], offset: f32, width: f32) -> (usize, f32) {
     let mut y = 0.0f32;
-    for (index, (w, h)) in sizes.iter().enumerate() {
-        let (w, h) = if *w == 0 || *h == 0 { (800, 1200) } else { (*w, *h) };
+    for (index, size) in sizes.iter().enumerate() {
+        let (w, h) = page_size(Some(size));
         let height = width * h as f32 / w as f32;
         if offset < y + height {
-            return index;
+            let native = (offset - y) * w as f32 / width;
+            return (index, native.clamp(0.0, h as f32));
         }
         y += height;
     }
-    sizes.len().saturating_sub(1)
+    let last = sizes.len().saturating_sub(1);
+    let (_, h) = page_size(sizes.get(last));
+    (last, h as f32)
 }
 
-/// Scrolls the strip by `dy` points, from a wheel, a button or a key. The position is kept as a
-/// fraction of the scrollable length, so a zoom or a layout change keeps the same place.
+/// Which page sits at the top of the strip when it is scrolled by `offset` points.
+#[allow(dead_code)] // the page-mapping tests read it; the reader uses the `_ex` form
+fn page_at_offset(sizes: &[(u32, u32)], offset: f32, width: f32) -> usize {
+    page_at_offset_ex(sizes, offset, width).0
+}
+
+/// The strip offset of `native` image pixels down `anchor`, at a given strip width.
+fn offset_for(sizes: &[(u32, u32)], anchor: usize, native: f32, width: f32) -> f32 {
+    let count = sizes.len();
+    if count == 0 {
+        return 0.0;
+    }
+    let anchor = anchor.min(count - 1);
+    let above: f32 = sizes
+        .iter()
+        .take(anchor)
+        .map(|size| display_height(size, width))
+        .sum();
+    let (w, h) = page_size(sizes.get(anchor));
+    above + native.clamp(0.0, h as f32) * width / w as f32
+}
+
+/// The strip offset of the reading anchor: the page under the top edge, and the image row there.
+fn anchor_offset(reading: &Reading, width: f32) -> f32 {
+    offset_for(
+        &reading.sizes,
+        reading.scroll_page.get(),
+        reading.scroll_y.get(),
+        width,
+    )
+}
+
+/// Scrolls the strip by `dy` points, from a wheel, a button or a key. The position is anchored to
+/// the page under the top edge and a row in that page's own pixels, so a page whose height arrives
+/// later (or a zoom) keeps the same image under the top edge instead of jumping.
 fn scroll_by(s: &mut State, dy: f32) {
     let max = s.scroll_max.get();
-    let step = if max > 0.0 { dy / max } else { 0.0 };
-    s.scroll_frac.set((s.scroll_frac.get() + step).clamp(0.0, 1.0));
+    let Some(reading) = &s.reading else {
+        // No reader (unit tests): the plain fraction model.
+        let step = if max > 0.0 { dy / max } else { 0.0 };
+        s.scroll_frac
+            .set((s.scroll_frac.get() + step).clamp(0.0, 1.0));
+        return;
+    };
+    let width = s.strip_width.get().max(1.0);
+    let next = (anchor_offset(reading, width) + dy).clamp(0.0, max);
+    let (page, native) = page_at_offset_ex(&reading.sizes, next, width);
+    reading.scroll_page.set(page);
+    reading.scroll_y.set(native);
+    s.scroll_frac.set(if max > 0.0 { next / max } else { 0.0 });
 }
 
 /// Handles wheel deltas over the reader's page area and scrolls the webtoon strip.
@@ -2900,17 +2987,18 @@ fn webtoon_strip(
     let total: f32 = reading
         .sizes
         .iter()
-        .map(|(w, h)| {
-            let (w, h) = if *w == 0 || *h == 0 { (800, 1200) } else { (*w, *h) };
-            width * h as f32 / w as f32
-        })
+        .map(|size| display_height(size, width))
         .sum();
     let viewport_h = cx.window_layout(&strip_key).map(|r| r[3]).unwrap_or(480.0);
     let max = (total - viewport_h).max(0.0);
     s.scroll_max.set(max);
-    let offset = s.scroll_frac.get().clamp(0.0, 1.0) * max;
-    let visible = page_at_offset(&reading.sizes, offset, width);
+    s.strip_width.set(width);
+    let offset = anchor_offset(reading, width).clamp(0.0, max);
+    let (visible, native) = page_at_offset_ex(&reading.sizes, offset, width);
     reading.scroll_page.set(visible);
+    reading.scroll_y.set(native);
+    s.scroll_frac
+        .set(if max > 0.0 { offset / max } else { 0.0 });
 
     // Crossing into another page queues it and the pages after it.
     if reading.requested_from.get() != visible {
@@ -4070,6 +4158,7 @@ fn scene_reader(s: &mut State) {
                     page_error: None,
                     preload: None,
                     scroll_page: std::cell::Cell::new(0),
+                    scroll_y: std::cell::Cell::new(0.0),
                     requested_from: std::cell::Cell::new(usize::MAX),
                     status: ReadingStatus::Ready,
                     resume_page: 0,
@@ -4602,6 +4691,37 @@ mod tests {
         fill_tiles(&unknown, w, 26_708, &vec![0u8; w as usize * 26_708 * 4]);
         assert_eq!(unknown.tiles[0].size(), (w, 4096));
         assert!(unknown.ready(), "the used tiles are all filled");
+    }
+
+    #[test]
+    fn the_scroll_anchor_holds_still_when_a_page_grows() {
+        // 420 points into a placeholder page: 540 of its 720-wide pixels.
+        let (page, native) = page_at_offset_ex(&[(720, 1200)], 420.0, 560.0);
+        assert_eq!(page, 0);
+        assert!((native - 540.0).abs() < 0.01);
+        // The page's real height arrives; the same image row stays under the top edge.
+        let offset = offset_for(&[(720, 26_708)], 0, native, 560.0);
+        assert!((offset - 420.0).abs() < 0.01, "offset {offset}");
+    }
+
+    #[test]
+    fn chapter_turns_follow_reading_order() {
+        let _guard = cache_guard();
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_chapter(1, 2); // Chapter 230
+        assert_eq!(state.reading.as_ref().unwrap().chapter, 2);
+        state.turn_chapter(1); // next in the story is 231, at index 1
+        assert_eq!(state.reading.as_ref().unwrap().chapter, 1);
+        state.turn_chapter(-1); // and back to 230
+        assert_eq!(state.reading.as_ref().unwrap().chapter, 2);
+        state.open_chapter(1, 0); // Chapter 232 is the last in reading order
+        state.turn_chapter(1);
+        assert_eq!(
+            state.reading.as_ref().unwrap().chapter,
+            0,
+            "nothing after the latest chapter"
+        );
     }
 
     #[test]
