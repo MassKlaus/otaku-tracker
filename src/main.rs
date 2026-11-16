@@ -5,6 +5,7 @@
 //! same view headlessly, which is how the layout gets checked without a display.
 
 mod cache;
+mod debug;
 mod scrape;
 mod sources;
 
@@ -255,6 +256,10 @@ enum ZoomMode {
 /// The stops the zoom buttons move through, 10% to 300%.
 const ZOOM_STOPS: [f32; 9] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
+/// How long one page image may take before the reader marks it failed and moves on, instead of
+/// letting a single dead image stall the whole chapter.
+const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How the reader lays a chapter out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ReadMode {
@@ -267,6 +272,79 @@ enum ReadMode {
     Webtoon,
 }
 
+/// A page's image, cut into GPU-safe vertical tiles. Some sites serve a whole chapter page as a
+/// single 20,000-pixel-tall image; one texture that tall exceeds the GPU's limit and the upload
+/// dies, leaving the page on "loading" forever. Tiles keep every texture small and stack with no
+/// seam in the strip.
+#[derive(Clone)]
+struct PagePixels {
+    tiles: Vec<Pixels>,
+    /// How many tiles the page actually uses; the rest are spare room for a page whose height is
+    /// only learnt when its image arrives.
+    needed: usize,
+}
+
+/// The tallest texture the reader uploads; 4096 is under every backend's 2D texture limit.
+const MAX_TILE_HEIGHT: u32 = 4096;
+
+/// Tiles made for a page whose height is not known yet: room for 64k pixels of strip.
+const SPARE_TILES: usize = 16;
+
+impl PagePixels {
+    fn new(height: u32) -> Self {
+        let needed = if height == 0 {
+            1
+        } else {
+            (height as usize).div_ceil(MAX_TILE_HEIGHT as usize)
+        };
+        PagePixels {
+            tiles: (0..needed).map(|_| Pixels::new()).collect(),
+            needed,
+        }
+    }
+
+    fn unknown() -> Self {
+        PagePixels {
+            tiles: (0..SPARE_TILES).map(|_| Pixels::new()).collect(),
+            needed: SPARE_TILES,
+        }
+    }
+
+    fn set_needed(&mut self, height: u32) {
+        self.needed = ((height as usize).div_ceil(MAX_TILE_HEIGHT as usize))
+            .clamp(1, self.tiles.len());
+    }
+
+    fn ready(&self) -> bool {
+        self.tiles
+            .iter()
+            .take(self.needed)
+            .all(|tile| tile.size().0 > 0)
+    }
+
+    fn clear(&mut self) {
+        for tile in &mut self.tiles {
+            *tile = Pixels::new();
+        }
+    }
+}
+
+/// Cuts a decoded page into vertical tiles and hands each one to its `Pixels`. `rgba` holds
+/// `w * h * 4` bytes, rows top first.
+fn fill_tiles(pixels: &PagePixels, w: u32, h: u32, rgba: &[u8]) {
+    let stride = w as usize * 4;
+    for (index, tile) in pixels.tiles.iter().enumerate() {
+        let y0 = index * MAX_TILE_HEIGHT as usize;
+        if y0 >= h as usize {
+            break;
+        }
+        let rows = (h as usize - y0).min(MAX_TILE_HEIGHT as usize);
+        let start = y0 * stride;
+        let end = start + rows * stride;
+        tile.set(w, rows as u32, rgba[start..end].to_vec());
+    }
+}
+
 /// The chapter open in the reader: which page, and the pages decoded so far.
 struct Reading {
     entry: usize,
@@ -276,9 +354,9 @@ struct Reading {
     /// Every page's pixel size, straight from the chapter manifest, so boxes can be laid out
     /// before any image is decoded.
     sizes: Vec<(u32, u32)>,
-    /// One `Pixels` per page, made up front: an element keeps its reference, so a page appears
+    /// One `PagePixels` per page, made up front: an element keeps its reference, so a page appears
     /// the moment the worker fills it, without rebuilding the view.
-    pixels: HashMap<usize, Pixels>,
+    pixels: HashMap<usize, PagePixels>,
     /// Pages already handed to the sequential worker.
     queued: HashSet<usize>,
     /// Pages that failed to decode, so they aren't requested again on every frame.
@@ -286,7 +364,7 @@ struct Reading {
     /// Set when the current page failed to decode, so the reader never sits on Loading forever.
     page_error: Option<String>,
     /// Pages queued for the sequential preload worker.
-    preload: Option<std::sync::mpsc::Sender<(usize, Pixels)>>,
+    preload: Option<std::sync::mpsc::Sender<(usize, PagePixels)>>,
     /// The page at the top of the viewport, from the layout each build: the scroll position.
     scroll_page: std::cell::Cell<usize>,
     /// The page the view last queued around, so a build only queues when the scroll crosses one.
@@ -333,7 +411,7 @@ impl Reading {
             return;
         }
         let Some(pixels) = self.pixels.get(&page) else { return };
-        if pixels.size().0 > 0 {
+        if pixels.ready() {
             return;
         }
         if let Some(sender) = &self.preload {
@@ -822,9 +900,17 @@ impl State {
         let (Some(a), Some(b)) = (parse_number(&from_text), parse_number(&to_text)) else {
             return;
         };
-        let (from, to) = (a.min(b), a.max(b));
+        if self.download_range_between(index, a, b) > 0 {
+            self.range = None;
+        }
+    }
+
+    /// Starts a batch for every chapter numbered from `from` to `to`, in reading order. Returns
+    /// how many chapters the range covers (0 when none do).
+    fn download_range_between(&mut self, index: usize, from: f64, to: f64) -> usize {
+        let (from, to) = (from.min(to), from.max(to));
         let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&index) else {
-            return;
+            return 0;
         };
         let mut chapters: Vec<scrape::Chapter> =
             chapters_in_range(series, from, to).into_iter().cloned().collect();
@@ -832,11 +918,18 @@ impl State {
             let key = |c: &scrape::Chapter| chapter_number(&c.label).unwrap_or(f64::MAX);
             key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
         });
-        if chapters.is_empty() {
-            return;
+        let count = chapters.len();
+        if count == 0 {
+            return 0;
         }
-        self.range = None;
+        debug::event(
+            "download_range",
+            serde_json::json!({
+                "entry": index, "from": from, "to": to, "chapters": count,
+            }),
+        );
         self.start_download(index, chapters);
+        count
     }
 
     /// Opens a chapter in the reader. A chapter fetched within the last week reads straight from
@@ -854,17 +947,46 @@ impl State {
         let Some(host) = self.entries.get(entry).map(|e| e.source.host) else { return };
         let series_title = self.entries[entry].title.to_string();
 
+        let fresh = cache::load_fresh_chapter(&ch.url);
+        let manifest = if fresh.is_none() {
+            cache::load_manifest(&ch.url)
+        } else {
+            None
+        };
+        if debug::enabled() {
+            let state = if fresh.is_some() {
+                "fresh"
+            } else if let Some(manifest) = &manifest {
+                if manifest.is_fresh() { "partial" } else { "stale" }
+            } else {
+                "none"
+            };
+            debug::event(
+                "chapter_open",
+                serde_json::json!({
+                    "entry": entry,
+                    "chapter": chapter,
+                    "label": ch.label,
+                    "url": ch.url,
+                    "start_page": start_page,
+                    "cache": state,
+                    "pages": fresh.as_ref().or(manifest.as_ref()).map(|c| c.pages.len()),
+                }),
+            );
+        }
+
         // A complete, fresh chapter reads from disk without touching the network.
-        if let Some(cached) = cache::load_fresh_chapter(&ch.url) {
+        if let Some(cached) = fresh {
             self.read_cached(entry, chapter, cached, start_page);
             return;
         }
 
         // A half-read chapter resumes from its manifest while it is still inside the week. A
         // complete-but-stale chapter is dropped and fetched again.
-        if let Some(cached) = cache::load_manifest(&ch.url) {
+        if let Some(cached) = manifest {
             if !cached.is_fresh() {
                 cache::forget_chapter(&ch.url);
+                debug::event("chapter_cache_stale", serde_json::json!({"url": ch.url}));
             } else if !cached.sources.is_empty() && cached.sources.len() == cached.pages.len() {
                 let mut waiting = Reading::waiting(entry, chapter);
                 waiting.page = start_page;
@@ -896,6 +1018,23 @@ impl State {
         self.record_progress();
     }
 
+    /// Drops the open chapter's cached pages and reads it again from the site, keeping the page.
+    fn refresh_chapter(&mut self) {
+        let Some(reading) = &self.reading else { return };
+        let (entry, chapter, page) = (reading.entry, reading.chapter, reading.page);
+        let Some(Reader { state: ReadState::Ready(series), .. }) = self.readers.get(&entry) else {
+            return;
+        };
+        let Some(ch) = series.chapters.get(chapter) else { return };
+        debug::event(
+            "chapter_refresh",
+            serde_json::json!({"entry": entry, "chapter": chapter, "url": ch.url, "page": page}),
+        );
+        cache::forget_chapter(&ch.url);
+        self.reading = None;
+        self.open_chapter_at(entry, chapter, page);
+    }
+
     /// Reads a chapter that is complete on disk.
     fn read_cached(
         &mut self,
@@ -906,23 +1045,49 @@ impl State {
     ) {
         // One sequential worker per reading session: it decodes the pages we ask for, in the order
         // we ask for them, one at a time. Dropping the sender when the reader closes ends it.
-        let (preload, queue) = std::sync::mpsc::channel::<(usize, Pixels)>();
+        let (preload, queue) = std::sync::mpsc::channel::<(usize, PagePixels)>();
         let url = cached.url.clone();
         let files: Vec<String> = cached.pages.iter().map(|p| p.file.clone()).collect();
         let worker = self.handle.clone();
         std::thread::spawn(move || {
             while let Ok((page, pixels)) = queue.recv() {
                 let Some(file) = files.get(page) else { continue };
-                let problem = match cache::read_page(&url, file) {
-                    Some(bytes) => match scrape::rgba_from_bytes(&bytes) {
-                        Ok((w, h, rgba)) => {
-                            pixels.set(w, h, rgba);
-                            None
-                        }
-                        Err(e) => Some(e),
+                if debug::enabled() {
+                    debug::event("page_start", serde_json::json!({"page": page, "cached": true}));
+                }
+                let started = std::time::Instant::now();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<(), String> {
+                        let bytes = cache::read_page(&url, file).ok_or_else(|| {
+                            "the page file is missing from the cache".to_string()
+                        })?;
+                        let (w, h, rgba) = scrape::rgba_from_bytes(&bytes)?;
+                        fill_tiles(&pixels, w, h, &rgba);
+                        Ok(())
                     },
-                    None => Some("the page file is missing from the cache".to_string()),
+                ));
+                let problem = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(payload) => {
+                        let message = debug::panic_text(payload.as_ref());
+                        debug::event(
+                            "page_panic",
+                            serde_json::json!({"page": page, "message": message}),
+                        );
+                        Some(format!("the page worker panicked: {message}"))
+                    }
                 };
+                if debug::enabled() {
+                    debug::event(
+                        "page_end",
+                        serde_json::json!({
+                            "page": page,
+                            "ms": started.elapsed().as_millis(),
+                            "error": problem,
+                        }),
+                    );
+                }
                 if let Some(handle) = &worker {
                     handle.update(move |s: &mut State, _: &mut Tx| {
                         let still_here = s
@@ -941,8 +1106,12 @@ impl State {
             }
         });
 
-        let sizes = cached.pages.iter().map(|p| (p.w, p.h)).collect();
-        let pixels = (0..cached.pages.len()).map(|i| (i, Pixels::new())).collect();
+        let sizes: Vec<(u32, u32)> = cached.pages.iter().map(|p| (p.w, p.h)).collect();
+        let pixels = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, (_, height))| (index, PagePixels::new(*height)))
+            .collect();
         let start_page = start_page.min(cached.pages.len().saturating_sub(1));
         self.reading = Some(Reading {
             entry,
@@ -991,7 +1160,29 @@ impl State {
         let Some(handle) = self.handle.clone() else { return };
         std::thread::spawn(move || {
             let fetch = url.clone();
+            if debug::enabled() {
+                debug::event(
+                    "chapter_pages_start",
+                    serde_json::json!({"url": fetch, "domain": domain}),
+                );
+            }
+            let started = std::time::Instant::now();
             let result = scrape::chapter_pages(domain, &fetch);
+            let elapsed = started.elapsed().as_millis();
+            if debug::enabled() {
+                let event = match &result {
+                    Ok(urls) => serde_json::json!({
+                        "url": fetch, "pages": urls.len(), "ms": elapsed,
+                    }),
+                    Err(error) => serde_json::json!({
+                        "url": fetch, "error": error, "ms": elapsed,
+                    }),
+                };
+                debug::event(
+                    if result.is_ok() { "chapter_pages_ok" } else { "chapter_pages_error" },
+                    event,
+                );
+            }
             handle.update(move |s: &mut State, _: &mut Tx| {
                 // The reader may have moved on while the page was in flight.
                 let still_here = s
@@ -1056,51 +1247,116 @@ impl State {
             downloaded: false,
         });
 
+        if debug::enabled() {
+            debug::event(
+                "stream_begin",
+                serde_json::json!({
+                    "entry": entry,
+                    "chapter": chapter,
+                    "label": label,
+                    "url": url,
+                    "pages": count,
+                    "known_sizes": sizes.iter().filter(|(w, h)| *w > 0 && *h > 0).count(),
+                }),
+            );
+        }
+
         let preload = match self.handle.clone() {
             Some(worker) => {
-                let (preload, queue) = std::sync::mpsc::channel::<(usize, Pixels)>();
+                let (preload, queue) = std::sync::mpsc::channel::<(usize, PagePixels)>();
                 let sources = urls;
                 let chapter_url = url.clone();
                 std::thread::spawn(move || {
                     let mut manifest = pages;
                     while let Ok((page, pixels)) = queue.recv() {
                         let Some(file) = manifest.get(page).map(|p| p.file.clone()) else { continue };
-                        let bytes = match cache::read_page(&chapter_url, &file) {
-                            Some(bytes) => Some(bytes),
-                            None => sources.get(page).and_then(|u| scrape::image_bytes(u).ok()),
-                        };
-                        let mut dims = None;
-                        let problem = match bytes {
-                            Some(bytes) => {
-                                if !cache::page_path(&chapter_url, &file).is_file() {
-                                    cache::write_page(&chapter_url, &file, &bytes);
-                                }
-                                match scrape::rgba_from_bytes(&bytes) {
-                                    Ok((w, h, rgba)) => {
-                                        pixels.set(w, h, rgba);
-                                        dims = Some((w, h));
-                                        if let Some(p) = manifest.get_mut(page) {
-                                            if p.w != w || p.h != h {
-                                                p.w = w;
-                                                p.h = h;
+                        if debug::enabled() {
+                            debug::event(
+                                "page_start",
+                                serde_json::json!({
+                                    "page": page,
+                                    "url": sources.get(page),
+                                    "cached": cache::page_path(&chapter_url, &file).is_file(),
+                                }),
+                            );
+                        }
+                        let started = std::time::Instant::now();
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || {
+                                let bytes = match cache::read_page(&chapter_url, &file) {
+                                    Some(bytes) => Some(bytes),
+                                    None => sources.get(page).and_then(|url| {
+                                        scrape::image_bytes_with_timeout(url, PAGE_TIMEOUT).ok()
+                                    }),
+                                };
+                                let mut dims = None;
+                                let problem = match bytes {
+                                    Some(bytes) => {
+                                        if !cache::page_path(&chapter_url, &file).is_file() {
+                                            cache::write_page(&chapter_url, &file, &bytes);
+                                            if debug::enabled() {
+                                                debug::event(
+                                                    "page_cached",
+                                                    serde_json::json!({
+                                                        "page": page, "bytes": bytes.len(),
+                                                    }),
+                                                );
                                             }
                                         }
-                                        cache::save_chapter(&cache::CachedChapter {
-                                            url: chapter_url.clone(),
-                                            label: label.clone(),
-                                            series: series.clone(),
-                                            pages: manifest.clone(),
-                                            sources: sources.clone(),
-                                            fetched: cache::now_ms(),
-                                            downloaded: false,
-                                        });
-                                        None
+                                        match scrape::rgba_from_bytes(&bytes) {
+                                            Ok((w, h, rgba)) => {
+                                                fill_tiles(&pixels, w, h, &rgba);
+                                                dims = Some((w, h));
+                                                if let Some(p) = manifest.get_mut(page) {
+                                                    if p.w != w || p.h != h {
+                                                        p.w = w;
+                                                        p.h = h;
+                                                    }
+                                                }
+                                                cache::save_chapter(&cache::CachedChapter {
+                                                    url: chapter_url.clone(),
+                                                    label: label.clone(),
+                                                    series: series.clone(),
+                                                    pages: manifest.clone(),
+                                                    sources: sources.clone(),
+                                                    fetched: cache::now_ms(),
+                                                    downloaded: false,
+                                                });
+                                                None
+                                            }
+                                            Err(e) => Some(e),
+                                        }
                                     }
-                                    Err(e) => Some(e),
-                                }
+                                    None => Some("couldn't fetch this page".to_string()),
+                                };
+                                (problem, dims)
+                            },
+                        ));
+                        let (problem, dims) = match outcome {
+                            Ok(done) => done,
+                            Err(payload) => {
+                                let message = debug::panic_text(payload.as_ref());
+                                debug::event(
+                                    "page_panic",
+                                    serde_json::json!({"page": page, "message": message}),
+                                );
+                                (
+                                    Some(format!("the page worker panicked: {message}")),
+                                    None,
+                                )
                             }
-                            None => Some("couldn't fetch this page".to_string()),
                         };
+                        if debug::enabled() {
+                            debug::event(
+                                "page_end",
+                                serde_json::json!({
+                                    "page": page,
+                                    "ms": started.elapsed().as_millis(),
+                                    "error": problem,
+                                    "size": dims,
+                                }),
+                            );
+                        }
                         worker.update(move |s: &mut State, _: &mut Tx| {
                             let still_here = s
                                 .reading
@@ -1129,7 +1385,20 @@ impl State {
             .map(|r| r.resume_page)
             .unwrap_or(0)
             .min(count - 1);
-        let pixels = (0..count).map(|i| (i, Pixels::new())).collect();
+        let pixels = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, (_, height))| {
+                (
+                    index,
+                    if *height == 0 {
+                        PagePixels::unknown()
+                    } else {
+                        PagePixels::new(*height)
+                    },
+                )
+            })
+            .collect();
         self.reading = Some(Reading {
             entry,
             chapter,
@@ -1176,7 +1445,7 @@ impl State {
             return;
         }
         let Some(pixels) = reading.pixels.get(&page).cloned() else { return };
-        if pixels.size().0 > 0 {
+        if pixels.ready() {
             return;
         }
         reading.queued.insert(page);
@@ -1214,9 +1483,9 @@ impl State {
         };
         let from = pos.saturating_sub(15);
         for (index, pixels) in reading.pixels.iter_mut() {
-            if *index < from && pixels.size().0 > 0 {
+            if *index < from && pixels.ready() {
                 // Off screen and far behind: blank it. Scrolling back queues it again.
-                *pixels = Pixels::new();
+                pixels.clear();
             }
         }
     }
@@ -1228,12 +1497,21 @@ impl State {
             if let Some(slot) = reading.sizes.get_mut(page) {
                 *slot = (w, h);
             }
+            if let Some(pixels) = reading.pixels.get_mut(&page) {
+                pixels.set_needed(h);
+            }
         }
         self.page_ready(page);
     }
 
     /// A page failed to decode; the reader says so instead of spinning on a placeholder.
     fn page_failed(&mut self, page: usize, error: String) {
+        if debug::enabled() {
+            debug::event(
+                "page_failed",
+                serde_json::json!({"page": page, "error": error}),
+            );
+        }
         let Some(reading) = &mut self.reading else { return };
         reading.queued.remove(&page);
         reading.failed.insert(page);
@@ -1267,7 +1545,7 @@ impl State {
             .reading
             .as_ref()
             .and_then(|r| r.pixels.get(&page))
-            .is_some_and(|p| p.size().0 > 0);
+            .is_some_and(|p| p.ready());
         if !decoded {
             if let Some(reading) = self.reading.as_mut() {
                 reading.page_error = None;
@@ -2669,14 +2947,26 @@ fn webtoon_strip(
             .key(format!("{prefix}-page-{i}"))
             .size(width, height)
             .child(placeholder);
-        if let Some(pixels) = reading.pixels.get(&i) {
-            // Drawn over the placeholder; empty pixels draw nothing, so the placeholder shows.
-            cell = cell.child(
-                el()
-                    .absolute(0.0, 0.0)
-                    .size(width, height)
-                    .pixels_fit(pixels, SurfaceFit::Fit),
-            );
+        if let Some(page_pixels) = reading.pixels.get(&i) {
+            // Draw the page's tiles in one column, edge to edge. Empty tiles (spare room for a
+            // page whose height wasn't known yet) are beyond `h` and never drawn.
+            let mut y = 0u32;
+            let mut column = col().w(width).h(height);
+            for tile in &page_pixels.tiles {
+                if y >= h {
+                    break;
+                }
+                let rows = (h - y).min(MAX_TILE_HEIGHT);
+                let tile_height = width * rows as f32 / w as f32;
+                column = column.child(
+                    el()
+                        .w(width)
+                        .h(tile_height)
+                        .pixels_fit(tile, SurfaceFit::Fit),
+                );
+                y += rows;
+            }
+            cell = cell.child(column.absolute(0.0, 0.0));
         }
         cell
     });
@@ -3413,12 +3703,36 @@ fn reading(s: &State, cx: &mut Cx<State>, _app: &tok::Theme) -> El {
         webtoon_strip(s, reading, cx, t, width, "wt")
     } else {
         let error_page = reading.page;
-        match reading.pixels.get(&reading.page).filter(|p| p.size().0 > 0) {
-            Some(pixels) => el()
-                .w_full()
-                .h_full()
-                .center()
-                .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit)),
+        match reading.pixels.get(&reading.page).filter(|p| p.ready()) {
+            Some(page_pixels) => {
+                let (w, h) = reading
+                    .sizes
+                    .get(reading.page)
+                    .copied()
+                    .unwrap_or((800, 1200));
+                let (w, h) = if w == 0 || h == 0 { (800, 1200) } else { (w, h) };
+                let box_w = cx.window_layout("reader-page").map(|r| r[2]).unwrap_or(560.0);
+                let box_h = cx.window_layout("reader-page").map(|r| r[3]).unwrap_or(640.0);
+                let scale = (box_w / w as f32).min(box_h / h as f32);
+                let draw_w = (w as f32 * scale).max(1.0);
+                let mut column = col().w(draw_w);
+                let mut y = 0u32;
+                for tile in &page_pixels.tiles {
+                    if y >= h {
+                        break;
+                    }
+                    let rows = (h - y).min(MAX_TILE_HEIGHT);
+                    let tile_height = draw_w * rows as f32 / w as f32;
+                    column = column.child(
+                        el()
+                            .w(draw_w)
+                            .h(tile_height)
+                            .pixels_fit(tile, SurfaceFit::Fit),
+                    );
+                    y += rows;
+                }
+                el().w_full().h_full().center().child(column)
+            }
             None => match &reading.page_error {
                 Some(e) => col()
                     .w_full()
@@ -3469,7 +3783,10 @@ fn reading(s: &State, cx: &mut Cx<State>, _app: &tok::Theme) -> El {
         .items_center()
         .gap(8.0)
         .child(bubble("‹", "chapter-prev", false, t, |s: &mut State| s.turn_chapter(-1)))
-        .child(bubble("›", "chapter-next", false, t, |s: &mut State| s.turn_chapter(1)));
+        .child(bubble("›", "chapter-next", false, t, |s: &mut State| s.turn_chapter(1)))
+        .child(bubble("↺", "chapter-refresh", false, t, |s: &mut State| {
+            s.refresh_chapter()
+        }));
 
     if s.settings.mode == ReadMode::Webtoon {
         rail = rail
@@ -3560,6 +3877,7 @@ fn reading(s: &State, cx: &mut Cx<State>, _app: &tok::Theme) -> El {
                 )
                 .child(
                     el()
+                        .key("reader-page")
                         .w_full()
                         .grow(1.0)
                         .min_h(0.0)
@@ -3724,13 +4042,15 @@ fn scene_reader(s: &mut State) {
                     show_cover(&cover, &bytes);
                 }
                 let mut pixels = HashMap::new();
-                let page = Pixels::new();
                 if let Some(meta) = cached.pages.first() {
+                    let page = PagePixels::new(meta.h);
                     if let Some(bytes) = cache::read_page(&ch.url, &meta.file) {
-                        show_cover(&page, &bytes);
+                        if let Ok((w, h, rgba)) = scrape::rgba_from_bytes(&bytes) {
+                            fill_tiles(&page, w, h, &rgba);
+                        }
                     }
+                    pixels.insert(0, page);
                 }
-                pixels.insert(0, page);
                 s.readers.insert(
                     1,
                     Reader {
@@ -3779,12 +4099,26 @@ fn scene_reader_loading(s: &mut State) {
     scene_reader(s);
     if let Some(reading) = s.reading.as_mut() {
         for pixels in reading.pixels.values_mut() {
-            *pixels = Pixels::new();
+            pixels.clear();
         }
     }
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let debugging = args.iter().any(|arg| arg == "--debug");
+    if debugging {
+        debug::enable();
+        debug::install_panic_hook();
+    }
+    let debug_port = args
+        .iter()
+        .position(|arg| arg == "--debug-port")
+        .and_then(|index| args.get(index + 1))
+        .and_then(|port| port.parse::<u16>().ok())
+        .unwrap_or(8765);
+    let headless = args.iter().any(|arg| arg == "--snap" || arg == "--html");
+
     let app = rune::App::new(AppSpec::<State> {
         scenes: &[
             ("library", scene_collection),
@@ -3808,6 +4142,9 @@ fn main() {
         ..AppSpec::new("Otaku Tracker", (900.0, 720.0), || State::new(None), view)
     });
     let handle = app.handle();
+    if debugging && !headless {
+        debug::start_server(handle.clone(), debug_port);
+    }
     app.init(move || State::new(Some(handle.clone()))).run();
 }
 
@@ -4248,6 +4585,72 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_page_is_cut_into_gpu_safe_tiles() {
+        let (w, h) = (2u32, 10_000u32);
+        let pixels = PagePixels::new(h);
+        assert_eq!(pixels.tiles.len(), 3, "4096 + 4096 + 1808");
+        let rgba = vec![7u8; w as usize * h as usize * 4];
+        fill_tiles(&pixels, w, h, &rgba);
+        assert_eq!(pixels.tiles[0].size(), (w, 4096));
+        assert_eq!(pixels.tiles[1].size(), (w, 4096));
+        assert_eq!(pixels.tiles[2].size(), (w, 1808));
+        assert!(pixels.ready());
+
+        let mut unknown = PagePixels::unknown();
+        assert_eq!(unknown.tiles.len(), SPARE_TILES);
+        unknown.set_needed(26_708);
+        fill_tiles(&unknown, w, 26_708, &vec![0u8; w as usize * 26_708 * 4]);
+        assert_eq!(unknown.tiles[0].size(), (w, 4096));
+        assert!(unknown.ready(), "the used tiles are all filled");
+    }
+
+    #[test]
+    fn debug_state_reports_the_open_chapter() {        let _guard = cache_guard();
+        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=229";
+        cache_fake_chapter(url, 12);
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_chapter(1, 3);
+        let json = debug::state_json(&state);
+        assert_eq!(json["screen"], "reader");
+        assert_eq!(json["chapter"]["index"], 3);
+        assert_eq!(json["chapter"]["label"], "Chapter 229");
+        assert_eq!(json["reading"]["page_count"], 12);
+        assert_eq!(json["reading"]["pages"].as_array().unwrap().len(), 12);
+        cache::forget_chapter(url);
+    }
+
+    #[test]
+    fn refreshing_a_chapter_drops_its_cache_and_reads_again() {
+        let _guard = cache_guard();
+        let url = "https://demonicscans.org/chaptered.php?manga=1&chapter=229";
+        cache_fake_chapter(url, 3);
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        state.open_chapter(1, 3);
+        assert!(cache::load_manifest(url).is_some(), "the chapter is cached");
+        state.refresh_chapter();
+        assert!(cache::load_manifest(url).is_none(), "the cache was dropped");
+        assert!(
+            matches!(
+                state.reading.as_ref().map(|r| &r.status),
+                Some(ReadingStatus::Loading)
+            ),
+            "and the chapter is fetched again"
+        );
+        cache::forget_chapter(url);
+    }
+
+    #[test]
+    fn download_range_between_counts_only_the_chapters_inside_it() {
+        let mut state = State::new(None);
+        scene_entry(&mut state);
+        assert_eq!(state.download_range_between(1, 229.0, 231.0), 3);
+        assert_eq!(state.download_range_between(1, 231.0, 229.0), 3, "either order");
+        assert_eq!(state.download_range_between(1, 300.0, 400.0), 0);
+    }
+
+    #[test]
     #[ignore]
     fn fetches_a_real_site_favicon() {
         let _guard = cache_guard();
@@ -4438,7 +4841,9 @@ mod tests {
         if let Some(reading) = state.reading.as_mut() {
             reading.scroll_page.set(20);
             for pixels in reading.pixels.values() {
-                pixels.set(1, 1, vec![10, 20, 30, 255]);
+                for tile in &pixels.tiles {
+                    tile.set(1, 1, vec![10, 20, 30, 255]);
+                }
             }
         }
         for page in 0..30 {
@@ -4447,11 +4852,11 @@ mod tests {
         let reading = state.reading.as_ref().expect("reading");
         for i in 5..30 {
             assert!(
-                reading.pixels[&i].size().0 > 0,
+                reading.pixels[&i].ready(),
                 "page {i} is at or below the viewport and must stay decoded"
             );
         }
-        assert_eq!(reading.pixels[&0].size().0, 0, "pages far above are released");
+        assert!(!reading.pixels[&0].ready(), "pages far above are released");
         cache::forget_chapter(url);
     }
 

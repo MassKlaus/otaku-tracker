@@ -86,10 +86,11 @@ more than fifteen behind are released. Arrow keys turn pages, `Left` is next in 
 
 Reading is its own full-window mode: the app's tabs, header and settings are hidden, and the page sits
 on a dark backdrop with a **‹** back bubble top-left and a floating rail of round buttons on the right
-— chapter prev/next, scroll up/down, zoom **− / % / +**, **1:1**, and the Manga / Comic / Webtoon
-switches (the active one is filled). `Escape` also goes back. Zoom steps through fixed stops from 10%
-to 300%, and **1:1** shows the page at its own pixel size for full detail. The scroll position is kept
-as a fraction of the strip, so zooming in or out holds your place.
+— chapter prev/next, **↺** clear this chapter's cache and fetch it again, scroll up/down, zoom
+**− / % / +**, **1:1**, and the Manga / Comic / Webtoon switches (the active one is filled). `Escape`
+also goes back. Zoom steps through fixed stops from 10% to 300%, and **1:1** shows the page at its own
+pixel size for full detail. The scroll position is kept as a fraction of the strip, so zooming in or
+out holds your place.
 
 **Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog, in two
 display forms: a **List** of rows, or **Icons** — a grid of site favicons with the name underneath.
@@ -108,6 +109,36 @@ row and a press to read it. The header totals what the cache holds.
 
 **Settings** — the defaults every screen starts from: appearance (auto/dark/light), reading layout,
 default download count, and the cache folder with its size. Saved to the cache folder.
+
+## Debugging
+
+`cargo run -- --debug` starts the app and a small control server on loopback (port 8765, or the next
+free one; `--debug-port N` picks another). The port is printed at startup and written to
+`%LOCALAPPDATA%\otaku-tracker\cache\debug\port`. The server is off unless `--debug` is given and
+never listens on anything but `127.0.0.1`.
+
+The same flag writes `cache/debug/log.jsonl`: chapter opens, the page-list fetch, every page fetch
+(URL, cache hit, bytes, milliseconds, error), decodes, cache writes, failures, panics and control
+commands. A panic in the page worker is logged and turns into `couldn't load` on that page instead
+of killing the worker. Every page fetch has a **10 s timeout**, so one dead image cannot stall the
+rest of the chapter — the reader marks it failed and moves on.
+
+| Request | Does |
+| --- | --- |
+| `GET /health` | Is the server up |
+| `GET /state` | Screen, entry, chapter, page count, per-page state, mode, zoom, download progress |
+| `GET /log?n=200` | The last N log events, as JSON |
+| `POST /goto {"screen":"library"}` | `recent`, `library`, `explore`, `downloads`, `settings`, or `entry` with `"entry":1` |
+| `POST /open {"entry":1,"chapter":294}` | Opens a chapter by number (or `"index":3`), optionally `"page":0` |
+| `POST /retry-page {"page":0}` | Forgets a failed page and asks for it again |
+| `POST /clear-chapter` | Clears the open chapter's cache and reads it again; or pass `"entry"` + `"chapter"` |
+| `POST /download-range {"entry":1,"from":294,"to":300}` | Starts a range download |
+
+```pwsh
+curl.exe http://127.0.0.1:8765/state
+curl.exe -X POST http://127.0.0.1:8765/open -d '{"entry":1,"chapter":294}'
+curl.exe http://127.0.0.1:8765/log?n=20
+```
 
 Scenes live in `main()`'s `AppSpec`: one per screen, so `recent`, `downloads`, `settings`,
 `explore-grid` and `entry-range` all render headlessly. `source` fakes its page so snapshots don't
@@ -190,6 +221,7 @@ which can be written from that thread and wakes the window itself.
 %LOCALAPPDATA%\otaku-tracker\cache\favicons\<hash>.img          a site's favicon, as downloaded
 %LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\index.json   page files + their pixel sizes
 %LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\pages\*.img  the page images, as downloaded
+%LOCALAPPDATA%\otaku-tracker\cache\debug\log.jsonl              --debug events and errors
 ```
 
 Series are keyed by site + the entry's title (the JSON carries the real page URL); chapters by their
@@ -202,6 +234,11 @@ dropped and the next read fetches it again. Explicit downloads never expire. `Re
 series; the reader decodes page files off disk on a worker and streams missing pages from the site
 one at a time.
 
+Some sites serve a whole chapter page as one very tall strip image (20,000+ pixels). A single GPU
+texture that tall exceeds the backend's limit and its upload dies, which used to leave the page on
+`loading…` forever. Every page is now cut into 4096-pixel vertical tiles before upload; the tiles
+stack with no seam and each is under the texture limit.
+
 Adding a site means adding its rules here and its domain to `supported`. The archived Kotatsu parsers
 are Kotlin, so nothing is imported from them — the catalog only tells us which sites exist.
 
@@ -209,6 +246,7 @@ are Kotlin, so nothing is imported from them — the catalog only tells us which
 
 ```
 src/main.rs   state, screens (collection/entry/explore/source), cards, chapters, tests
+src/debug.rs  opt-in JSONL log and localhost control server
 src/sources.rs catalog loader (all / len / by_domain / by_kind) + tests
 src/scrape.rs per-site scrapers (search / series / covers) + parser tests
 src/cache.rs  local series + cover cache

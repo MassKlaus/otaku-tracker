@@ -118,6 +118,19 @@ pub fn location() -> PathBuf {
     dir()
 }
 
+/// Where the debug log and the control port live, when the app runs with `--debug`.
+pub fn debug_dir() -> PathBuf {
+    dir().join("debug")
+}
+
+pub fn debug_log_path() -> PathBuf {
+    debug_dir().join("log.jsonl")
+}
+
+pub fn debug_port_path() -> PathBuf {
+    debug_dir().join("port")
+}
+
 /// Bytes on disk in the cache.
 pub fn size_on_disk() -> u64 {
     fn walk(dir: &std::path::Path, total: &mut u64) {

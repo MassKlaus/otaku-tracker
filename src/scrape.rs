@@ -107,7 +107,16 @@ pub fn chapter_pages(domain: &str, url: &str) -> Result<Vec<String>, String> {
 
 /// Downloads one page image (the CDN sometimes swaps hosts; try the mirror too).
 pub fn image_bytes(url: &str) -> Result<Vec<u8>, String> {
-    match get_bytes(url) {
+    image_bytes_with_timeout(url, std::time::Duration::from_secs(25))
+}
+
+/// The same, with a hard per-attempt timeout the reader can keep short so one dead image doesn't
+/// stall a whole chapter.
+pub fn image_bytes_with_timeout(
+    url: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    match get_bytes_timeout(url, timeout) {
         Ok(bytes) => Ok(bytes),
         Err(first) => {
             let mirror = if url.contains("demoniclibs.com") {
@@ -117,7 +126,7 @@ pub fn image_bytes(url: &str) -> Result<Vec<u8>, String> {
             } else {
                 return Err(first);
             };
-            get_bytes(&mirror).map_err(|_| first)
+            get_bytes_timeout(&mirror, timeout).map_err(|_| first)
         }
     }
 }
@@ -201,11 +210,15 @@ pub fn search_best(domain: &str, title: &str) -> Result<Option<Hit>, String> {
 }
 
 fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    get_bytes_timeout(url, std::time::Duration::from_secs(25))
+}
+
+fn get_bytes_timeout(url: &str, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     ureq::get(&encode_url(url))
         .set("User-Agent", "otaku-tracker/0.1 (+personal library)")
         .set("Referer", "https://demonicscans.org/")
-        .timeout(std::time::Duration::from_secs(25))
+        .timeout(timeout)
         .call()
         .map_err(|e| describe(&e))?
         .into_reader()
