@@ -340,6 +340,7 @@ impl State {
         self.reading = Some(reading);
         self.go(Screen::Reader);
         self.play_for_reading();
+        self.find_genres(series);
         let (days, retries) = (self.settings.read_cache_days, self.settings.retries);
         self.task(
             move |bridge| {

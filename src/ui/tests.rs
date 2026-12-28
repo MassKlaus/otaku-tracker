@@ -311,3 +311,17 @@ fn home_lists_what_was_read_and_goes_on_from_there() {
     press(&mut rt, "tab-browse");
     assert!(rt.find("popular-100").is_some());
 }
+
+#[test]
+fn a_playlist_gets_its_genres() {
+    let mut rt = open("music-genre-list");
+    press(&mut rt, "genre-off-action");
+    press(&mut rt, "genre-add");
+    press(&mut rt, "genre-horror");
+    rt.update(|s, _| s.tagging.as_mut().unwrap().name = rune::TextEdit::new("Tower climbing"));
+    settle(&mut rt);
+    press(&mut rt, "genre-own");
+    press(&mut rt, "genre-done");
+    assert!(rt.state.tagging.is_none());
+    assert_eq!(rt.state.music.playlist(2).unwrap().genres, ["martial arts", "horror", "tower climbing"]);
+}

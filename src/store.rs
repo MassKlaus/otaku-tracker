@@ -188,6 +188,12 @@ pub struct Record {
     /// The playlist it is read to, when that isn't the one of its kind (see `music`).
     #[serde(default)]
     pub music: Option<u64>,
+    /// Genres the reader added, besides those of its site.
+    #[serde(default)]
+    pub genres: Vec<String>,
+    /// AniList's genres, once asked for because the site has none.
+    #[serde(default)]
+    pub found_genres: Option<Vec<String>>,
     /// Where it was read to on a phone, until the chapters are known (see `import`).
     #[serde(default)]
     pub reached: Option<Place>,
@@ -200,7 +206,12 @@ impl Record {
 
     /// Whether it is worth a file: a series that was only looked at is not.
     pub fn is_kept(&self) -> bool {
-        self.in_library || self.last.is_some() || self.downloads || self.music.is_some() || !self.read.is_empty()
+        self.in_library
+            || self.last.is_some()
+            || self.downloads
+            || self.music.is_some()
+            || !self.genres.is_empty()
+            || !self.read.is_empty()
     }
 
     pub fn branch(&self) -> String {
@@ -280,6 +291,7 @@ impl Record {
         other.added = self.added;
         other.mode = self.mode;
         other.music = self.music;
+        other.genres = self.genres.clone();
         let reached = self
             .chapters()
             .iter()

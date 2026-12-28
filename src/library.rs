@@ -88,6 +88,10 @@ impl State {
                 self.troubles.insert(id, e);
             }
         }
+        if let Some(record) = self.records.get_mut(&id) {
+            record.found_genres.take_if(|found| found.is_empty());
+        }
+        self.find_genres(id);
     }
 
     pub fn set_shelf(&mut self, id: i64, shelf: Option<Shelf>) {

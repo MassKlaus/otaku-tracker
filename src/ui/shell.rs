@@ -68,6 +68,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ),
         );
     }
+    if let Some(tagging) = &s.tagging {
+        ui::music::genre_picker(s, k, tagging, &mut layer);
+    }
     if let Some(naming) = &s.naming {
         ui::library::naming(k, naming, &mut layer);
     }

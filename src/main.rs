@@ -18,6 +18,7 @@ mod debug;
 mod download;
 mod fetch;
 #[cfg(windows)]
+mod genres;
 mod icon;
 mod images;
 mod import;

@@ -62,6 +62,8 @@ pub struct Playlist {
     pub blend: f32,
     /// What it plays for by itself.
     pub kinds: Vec<Kind>,
+    /// The genres it plays for, in their plain form (see `genres`).
+    pub genres: Vec<String>,
     /// The song it stopped in, and where.
     pub place: Option<(String, f64)>,
 }
@@ -248,8 +250,8 @@ impl State {
         self.music.saved.playlists.iter().find(|p| p.kinds.contains(&kind))
     }
 
-    /// What a series is read to: its own choice, or what its kind has. `SILENCE` is a choice too.
-    fn music_of(&self, series: i64) -> Option<u64> {
+    /// What a series is read to: its own choice, or what its genres or its kind have. `SILENCE` is a choice too.
+    pub fn music_of(&self, series: i64) -> Option<u64> {
         let record = self.record(series)?;
         let counts = |id: &u64| *id == SILENCE || self.music.playlist(*id).is_some_and(|p| !p.songs.is_empty());
         let own = record.music.filter(counts);
@@ -259,7 +261,8 @@ impl State {
             let mut others = self.records.values().filter(|r| r.manga.title.to_lowercase() == title);
             others.find_map(|r| r.music.filter(counts))
         };
-        own.or_else(same).or_else(|| self.playlist_for(self.kind_of(record)).map(|p| p.id))
+        let by_genre = || self.playlist_by_genre(record).map(|(p, _)| p.id);
+        own.or_else(same).or_else(by_genre).or_else(|| self.playlist_for(self.kind_of(record)).map(|p| p.id))
     }
 
     pub fn choose_music(&mut self, series: i64, choice: Option<u64>) {
@@ -813,6 +816,16 @@ mod tests {
         s.records.get_mut(&2).unwrap().manga.title = "OVERGEARED".into();
         s.choose_music(1, Some(3));
         assert_eq!((s.music_of(1), s.music_of(2)), (Some(3), Some(3)));
+    }
+
+    #[test]
+    fn a_genre_goes_before_a_kind_and_a_choice_before_both() {
+        let mut s = state();
+        s.music.playlist_mut(3).unwrap().genres = vec!["horror".into()];
+        s.records.get_mut(&1).unwrap().manga.tags.push(Tag { title: "Horror".into(), key: "9".into() });
+        assert_eq!((s.music_of(1), s.music_of(2)), (Some(3), Some(2)));
+        s.choose_music(1, Some(2));
+        assert_eq!(s.music_of(1), Some(2));
     }
 
     #[test]

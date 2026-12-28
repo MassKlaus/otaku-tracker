@@ -20,6 +20,7 @@ use crate::model::{Manga, SourceInfo};
 use crate::music::{self, Music};
 use crate::backup::Saved;
 use crate::categories::Naming;
+use crate::genres::Tagging;
 use crate::reader::Reading;
 use crate::settings::Settings;
 use crate::store::{self, Record, Shelf, Store};
@@ -122,6 +123,7 @@ pub struct State {
     pub bringing: Option<(usize, usize)>,
     pub picker: Option<Picker>,
     pub naming: Option<Naming>,
+    pub tagging: Option<Tagging>,
     /// A backup that was read, waiting for a yes to take its place.
     pub restoring: Option<Saved>,
     /// The file name of the newest backup.
@@ -246,6 +248,7 @@ impl State {
             bringing: None,
             picker: None,
             naming: None,
+            tagging: None,
             restoring: None,
             last_backup: None,
             selection: None,

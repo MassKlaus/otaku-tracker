@@ -12,6 +12,7 @@ use super::{
 use crate::app::{Act, Screen, State};
 use crate::cache::{self, ChapterDiskState};
 use crate::download::{JobStatus, Order};
+use crate::genres::{self, Of};
 use crate::library::{Pick, Picker, Selection, count};
 use crate::model::{Chapter, language_name};
 use crate::store::{Record, Shelf};
@@ -158,17 +159,28 @@ fn about_panel(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) -> El {
             .child(words("Also called", 12.0, 600.0, k.c.text_base).pt(6.0))
             .child(quiet(k, names).wrap().w_full());
     }
-    if !r.manga.tags.is_empty() {
-        let source = r.manga.source.clone();
-        let tags = r.manga.tags.iter().take(18).map(|tag| {
-            let (source, tag) = (source.clone(), (tag.title.clone(), tag.key.clone()));
-            chip(k, format!("tag-{}", tag.1), tag.0.clone(), false).on_press(move |s: &mut State| {
-                let query = crate::bridge::Query { tags: vec![tag.clone()], ..Default::default() };
-                s.open_feed(&source, query);
-                s.open_source(&source);
-            })
-        });
-        panel = panel.child(row().w_full().pt(8.0).flex_wrap().gaps(6.0, 6.0).children(tags.collect::<Vec<_>>()));
+    let source = r.manga.source.clone();
+    let tags = r.manga.tags.iter().take(18).map(|tag| {
+        let (source, tag) = (source.clone(), (tag.title.clone(), tag.key.clone()));
+        chip(k, format!("tag-{}", tag.1), tag.0.clone(), false).on_press(move |s: &mut State| {
+            let query = crate::bridge::Query { tags: vec![tag.clone()], ..Default::default() };
+            s.open_feed(&source, query);
+            s.open_source(&source);
+        })
+    });
+    let own = r.genres.iter().map(|genre| {
+        let off = genre.clone();
+        super::music::removable(k, format!("genre-off-{genre}"), genres::shown(genre))
+            .on_press(move |s: &mut State| s.toggle_genre(Of::Series(id), &off))
+    });
+    let mut tags: Vec<El> = tags.chain(own).collect();
+    tags.push(super::music::add_genre(k, Of::Series(id)));
+    panel = panel.child(row().w_full().pt(8.0).flex_wrap().gaps(6.0, 6.0).children(tags));
+    if r.manga.tags.is_empty() {
+        let found = r.found_genres.iter().flatten().cloned().collect::<Vec<_>>().join(", ");
+        if !found.is_empty() {
+            panel = panel.child(quiet(k, format!("On AniList: {found}")).wrap().w_full());
+        }
     }
     col().w(280.0).h_full().child(scroll(k, "about", panel))
 }

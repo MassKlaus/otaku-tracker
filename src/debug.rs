@@ -292,6 +292,8 @@ fn state(s: &State) -> Value {
             "unread": r.unread(),
             "fresh": r.fresh.len(),
             "last": r.last,
+            "genres": crate::genres::genres_of(r),
+            "music": s.music_of(r.manga.id).and_then(|id| s.music.playlist(id)).map(|p| &p.name),
         })).collect::<Vec<_>>(),
         "search": s.search.as_ref().map(|f| f.results.iter().map(|(name, hits)| match hits {
             Hits::Waiting => json!([name, "waiting"]),

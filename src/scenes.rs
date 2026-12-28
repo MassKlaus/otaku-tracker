@@ -39,6 +39,15 @@ pub const ALL: &[Scene] = &[
     ("confirm", confirm),
     ("music", music),
     ("music-series", music_series),
+    ("music-genres", |s| {
+        music(s);
+        s.show_playlist(2);
+        s.pick_genres(crate::genres::Of::Playlist(2));
+    }),
+    ("music-genre-list", |s| {
+        music(s);
+        s.show_playlist(2);
+    }),
     ("floating", floating),
     ("floating-reader", |s| {
         reading(s, ReadMode::Webtoon);
@@ -238,6 +247,7 @@ fn playlists(s: &mut State) {
         id: 2,
         name: "Fight scenes".into(),
         kinds: vec![Kind::Manhwa],
+        genres: vec!["action".into(), "martial arts".into()],
         songs: songs[3..].to_vec(),
         ..Default::default()
     };

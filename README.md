@@ -36,6 +36,9 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
   place counts, and nothing read here is lost.
 - **Backup.** Every day by itself, into a folder you pick, and put back from Settings. Downloads and
   plugins are not in it.
+- **Music by genre.** A playlist can play for genres, such as horror or romance. They come from the
+  series' site, or from AniList when a refresh finds none there, and you can add your own to a playlist or
+  a series.
 - **Music while you read.** Playlists of the songs on your computer, for manga, manhwa, manhua,
   comics, or only the series you pick. They start with a chapter, stop when it is closed, and go on
   where they were. Small floating controls stay on every screen, and fold into a button. Each has its own volume, bass, middle and treble, and blend between songs. Songs are measured

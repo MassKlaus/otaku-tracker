@@ -9,6 +9,7 @@ use rune_kit::{Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Swi
 use super::{EDGE, button, chip, empty, facts, header, icon_button, icons, primary, quiet, scroll, section, words};
 use crate::app::{Screen, State};
 use crate::audio::{EXTENSIONS, Sound};
+use crate::genres::{self, Of, Tagging};
 use crate::library::count;
 use crate::music::{Kind, Playlist, SILENCE, TONES};
 
@@ -165,6 +166,98 @@ fn with_open(s: &mut State, change: impl FnOnce(&mut Playlist)) {
     }
 }
 
+/// Something that was picked, which a press takes off again.
+pub fn removable(k: &Kit, key: String, label: String) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Take off {label}"))
+        .help("Take it off")
+        .focusable(true)
+        .max_w(300.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .radius(14.0)
+        .items_center()
+        .fill(k.c.text_base)
+        .child(words(label, 12.5, 520.0, k.c.bg_base).truncate().shrink().min_w(0.0))
+        .child(rune::icon(&icons::CLOSE, 11.0).color(k.c.bg_base))
+}
+
+pub fn add_genre(k: &Kit, of: Of) -> El {
+    button("Add genre", &icons::PLUS)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.pick_genres(of);
+            tx.focus("genre-name", true);
+        })
+        .build(k)
+        .key("genre-add")
+}
+
+/// The window to pick the genres of a playlist or a series in.
+pub fn genre_picker(s: &State, k: &Kit, tagging: &Tagging, layer: &mut Vec<El>) {
+    let of = tagging.of;
+    let done = |s: &mut State| s.tagging = None;
+    let name = super::field(
+        k,
+        "genre-name",
+        &tagging.name,
+        "Find a genre, or type your own",
+        &icons::TAGS,
+        |s| match &mut s.tagging {
+            Some(tagging) => &mut tagging.name,
+            // The field goes away with the window, so this is never typed into.
+            None => &mut s.library_query,
+        },
+        |s, _| s.genre_typed(),
+    );
+    let picked = s.picked_genres(of);
+    let chips = s.genres_to_pick().into_iter().take(80).map(|genre| {
+        let on = picked.contains(&genre);
+        chip(k, format!("genre-{genre}"), genres::shown(&genre), on)
+            .on_press(move |s: &mut State| s.toggle_genre(of, &genre))
+    });
+    let chips = row().w_full().pr(8.0).flex_wrap().gaps(6.0, 6.0).children(chips.collect::<Vec<_>>());
+    let typed = genres::plain(&tagging.name.text);
+    let mut buttons = row().w_full().gap(8.0).items_center();
+    if !typed.is_empty() && !picked.contains(&typed) {
+        buttons = buttons.child(
+            button(format!("Add \"{}\"", genres::shown(&typed)), &icons::PLUS)
+                .on_press(State::genre_typed)
+                .build(k)
+                .key("genre-own"),
+        );
+    }
+    let ready = primary("Done").on_press(done).build(k).key("genre-done");
+    let (title, about) = match of {
+        Of::Playlist(id) => (
+            format!("Genres for {}", s.music.playlist(id).map_or("", |p| p.name.as_str())),
+            "Series with these genres are read to this playlist.",
+        ),
+        Of::Series(id) => (
+            format!("Genres of {}", s.record(id).map_or("", |r| r.manga.title.as_str())),
+            "Yours are added to the ones its site has.",
+        ),
+    };
+    Dialog::new("genre-picker", title)
+        .open(true)
+        .fit()
+        .description(about)
+        .on_close(done)
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .gap(12.0)
+                .child(name)
+                .child(col().w_full().h(300.0).child(scroll(k, "genre-list", chips)))
+                .child(buttons.child(el().grow(1.0)).child(ready)),
+        )
+        .build(k, layer);
+}
+
 fn settings(s: &State, k: &Kit, list: &Playlist) -> El {
     let id = list.id;
     let name = TextInput::new(&s.music.name)
@@ -186,24 +279,16 @@ fn settings(s: &State, k: &Kit, list: &Playlist) -> El {
     });
     let own = s.series_of(id).into_iter().map(|r| {
         let series = r.manga.id;
-        let title = r.manga.title.clone();
-        row()
-            .key(format!("series-off-{series}"))
-            .role("button")
-            .label(format!("Take off {title}"))
-            .help("Take it off")
-            .focusable(true)
-            .max_w(300.0)
-            .px(12.0)
-            .py(6.0)
-            .gap(8.0)
-            .radius(14.0)
-            .items_center()
-            .fill(k.c.text_base)
+        removable(k, format!("series-off-{series}"), r.manga.title.clone())
             .on_press(move |s: &mut State| s.choose_music(series, None))
-            .child(words(title, 12.5, 520.0, k.c.bg_base).truncate().shrink().min_w(0.0))
-            .child(rune::icon(&icons::CLOSE, 11.0).color(k.c.bg_base))
     });
+    let genres = list.genres.iter().map(|genre| {
+        let off = genre.clone();
+        removable(k, format!("genre-off-{genre}"), genres::shown(genre))
+            .on_press(move |s: &mut State| s.toggle_genre(Of::Playlist(id), &off))
+    });
+    let mut genres: Vec<El> = genres.collect();
+    genres.push(add_genre(k, Of::Playlist(id)));
     let mut own: Vec<El> = own.collect();
     own.push(
         button("Add series", &icons::PLUS)
@@ -245,6 +330,8 @@ fn settings(s: &State, k: &Kit, list: &Playlist) -> El {
             card()
                 .child(section(k, "Plays for"))
                 .child(chips(own))
+                .child(quiet(k, "Then series with one of these genres"))
+                .child(chips(genres))
                 .child(quiet(k, "And every other series that is"))
                 .child(raised(k, kinds.collect())),
         )
@@ -715,9 +802,10 @@ pub fn choices(s: &State, series: i64) -> Vec<(String, Option<u64>)> {
     let lists = &s.music.saved.playlists;
     let Some(record) = s.record(series).filter(|_| !lists.is_empty()) else { return Vec::new() };
     let kind = s.kind_of(record);
-    let auto = match s.playlist_for(kind) {
-        Some(list) => format!("As all {}: {}", kind.label().to_lowercase(), list.name),
-        None => format!("As all {}: nothing", kind.label().to_lowercase()),
+    let auto = match (s.playlist_by_genre(record), s.playlist_for(kind)) {
+        (Some((list, shared)), _) => format!("By genre, {}: {}", shared[0], list.name),
+        (_, Some(list)) => format!("As all {}: {}", kind.label().to_lowercase(), list.name),
+        _ => format!("As all {}: nothing", kind.label().to_lowercase()),
     };
     let mut all = vec![(auto, None), ("No music".to_string(), Some(SILENCE))];
     all.extend(lists.iter().map(|p| (p.name.clone(), Some(p.id))));
