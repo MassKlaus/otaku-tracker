@@ -361,6 +361,14 @@ impl State {
         }
     }
 
+    /// What was picked in a dialog. Says so when the dialog couldn't be shown.
+    pub fn chosen_path(&mut self, answer: rune::FileDialogResult) -> Option<std::path::PathBuf> {
+        answer.unwrap_or_else(|why| {
+            self.say(format!("The window to choose from didn't open: {why}"));
+            None
+        })
+    }
+
     /// Says something at the bottom of the window for a few seconds.
     pub fn say(&mut self, text: impl Into<String>) {
         let id = self.next_id();

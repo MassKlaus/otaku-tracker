@@ -62,7 +62,7 @@ pub fn view(s: &State, k: &Kit) -> El {
 fn pick_folder(tx: &mut Tx, list: Option<u64>) {
     let options = FileDialogOptions { title: "Choose a folder of songs".into(), ..Default::default() };
     tx.open_folder(options, move |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
-        if let Ok(Some(path)) = answer {
+        if let Some(path) = s.chosen_path(answer) {
             let id = list.unwrap_or_else(|| s.new_playlist());
             s.add_songs(id, vec![path]);
         }
@@ -73,7 +73,7 @@ fn pick_song(tx: &mut Tx, list: u64) {
     let options = FileDialogOptions { title: "Choose a song".into(), ..Default::default() }
         .filter("Songs", &EXTENSIONS);
     tx.open_file(options, move |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
-        if let Ok(Some(path)) = answer {
+        if let Some(path) = s.chosen_path(answer) {
             s.add_songs(list, vec![path]);
         }
     });

@@ -261,7 +261,7 @@ fn sources(s: &State, k: &Kit) -> El {
             let options = FileDialogOptions { title: "Choose a plugin".into(), ..Default::default() }
                 .filter("Plugins", &["jar", "apk", "zip"]);
             tx.open_file(options, |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
-                if let Ok(Some(path)) = answer {
+                if let Some(path) = s.chosen_path(answer) {
                     s.plugin_from.replace_text(path.to_string_lossy());
                 }
             });

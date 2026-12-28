@@ -12,7 +12,7 @@ bundle = ["dep:flate2", "dep:tar"]
 
 [dependencies]
 # Rune is pre-release: pin a rev of `dev`, which is never rewritten.
-rune = { git = "https://github.com/anomalyco/rune", rev = "f545a88e46db435691136029a40e0db65cf91c9f" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "f545a88e46db435691136029a40e0db65cf91c9f", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f545a88e46db435691136029a40e0db65cf91c9f" }
 
 serde = { version = "1", features = ["derive"] }
