@@ -113,7 +113,7 @@ mod tests {
     fn a_category_is_made_filled_renamed_and_deleted() {
         let mut s = State::empty();
         s.records.insert(1, Record::new(Manga { id: 1, ..Default::default() }));
-        let mut name = |s: &mut State, category, series, name: &str| {
+        let name = |s: &mut State, category, series, name: &str| {
             s.name_category(category, series);
             s.naming.as_mut().unwrap().name = TextEdit::new(name);
             s.category_named();

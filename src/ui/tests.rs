@@ -288,3 +288,26 @@ fn a_category_is_added_from_the_library() {
     press(&mut rt, "confirm-yes");
     assert!(rt.state.settings.categories.is_empty());
 }
+
+#[test]
+fn home_lists_what_was_read_and_goes_on_from_there() {
+    let mut rt = open("home");
+    assert!(rt.find("popular-100").is_none(), "what is popular is under Browse");
+    let ids: Vec<i64> = rt.state.history().iter().map(|r| r.manga.id).collect();
+    assert!(rt.find("continue").is_some());
+    press(&mut rt, &format!("home-info-{}", ids[1]));
+    assert_eq!(rt.state.screen, Screen::Series(ids[1]));
+    press(&mut rt, "back");
+    press(&mut rt, &format!("home-{}", ids[1]));
+    assert_eq!(rt.state.screen, Screen::Reader);
+    assert_eq!(rt.state.reading.as_ref().unwrap().series, ids[1]);
+
+    let mut rt = open("home");
+    let title = rt.state.record(ids[2]).unwrap().manga.title.clone();
+    rt.update(move |s, _| s.history_query = rune::TextEdit::new(&title));
+    settle(&mut rt);
+    assert!(rt.find(&format!("home-{}", ids[2])).is_some());
+    assert!(rt.find(&format!("home-{}", ids[1])).is_none() && rt.find("continue").is_none());
+    press(&mut rt, "tab-browse");
+    assert!(rt.find("popular-100").is_some());
+}

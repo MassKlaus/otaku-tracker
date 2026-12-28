@@ -201,7 +201,7 @@ fn start(s: &State, k: &Kit, width: f32) -> El {
     let tile = ((width - 2.0 * EDGE - 12.0 * (across - 1.0)) / across).floor();
     let tiles = pinned.iter().map(|source| source_tile(s, k, source, tile));
     let shown = s.sources.iter().filter(|source| s.shows(source)).count();
-    page.child(
+    page = page.child(
         col()
             .w_full()
             .gap(12.0)
@@ -222,7 +222,31 @@ fn start(s: &State, k: &Kit, width: f32) -> El {
             } else {
                 row().w_full().flex_wrap().gaps(12.0, 12.0).children(tiles.collect::<Vec<_>>())
             }),
-    )
+    );
+    if s.popular.is_empty() { page } else { page.child(popular(s, k, width)) }
+}
+
+/// What people read right now, on any source.
+fn popular(s: &State, k: &Kit, width: f32) -> El {
+    let (across, size) = columns(width);
+    let cards = s.popular.iter().take(across * 2).map(|title| {
+        let open = title.clone();
+        card(
+            s,
+            k,
+            size,
+            Card {
+                key: format!("popular-{}", title.id),
+                source: "",
+                cover: &title.cover,
+                title: &title.title,
+                about: facts([title.kind_label(), title.status_label()]),
+                ..Default::default()
+            },
+        )
+        .on_press(move |s: &mut State| s.open_title(open.clone()))
+    });
+    home::shelf(k, "Popular right now", None, cards.collect())
 }
 
 fn source_icon(s: &State, k: &Kit, source: &str, size: f32) -> El {

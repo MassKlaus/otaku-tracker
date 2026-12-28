@@ -20,9 +20,9 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
   install from Settings, and so do other plugins made for Kotatsu or Futon.
 - **Browse.** One search asks all your pinned sources at once. Each source also has its own lists,
   orders, genres and settings, such as another address when a site has moved. A pasted link to a
-  series opens it.
-- **Library and Home.** Shelves, your own categories, sorting, and what is new since you last read. Home continues where
-  you stopped.
+  series opens it. What is popular right now is listed below your sources.
+- **Library and Home.** Shelves, your own categories, sorting, and what is new since you last read. Home shows
+  everything you read as covers, last read first, each going on where you stopped.
 - **Reader.** A strip to scroll for webtoons, with or without gaps, or one or two pages at a time,
   turning right to left, left to right or downwards. Zoom,
   full screen, the next chapters fetched ahead, and your place kept to the page.

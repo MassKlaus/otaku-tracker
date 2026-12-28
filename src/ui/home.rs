@@ -1,64 +1,79 @@
-//! What to read now: what was being read, what came out, and what others read.
+//! What was read, as covers, each going on where it was left.
 
-use rune::{Cx, El, col, el, row};
+use std::rc::Rc;
+
+use rune::{Color, Cx, El, GrowthSpec, col, el, row};
 use rune_kit::Kit;
 
 use super::{
-    Card, EDGE, GAP, ago, bar, button, card, columns, cover, facts, header, icons, primary, quiet, room,
-    scroll, section, words,
+    COVER_SHAPE, Card, EDGE, GAP, ago, bar, button, card, columns, cover, empty, facts, field, header,
+    icon_button, icons, primary, quiet, room, scroll, section, words,
 };
 use crate::app::{Screen, State};
 use crate::library::count;
 use crate::store::Record;
 
+/// A line of the home screen.
+#[derive(Clone)]
+enum Line {
+    Last(i64),
+    Covers(Vec<i64>),
+}
+
 pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
-    let width = room(cx);
-    let (across, size) = columns(width);
     let history = s.history();
-    let new = s.with_new();
-    let mut page = col().w_full().px(EDGE).pb(36.0).gap(30.0);
-    if history.is_empty() && new.is_empty() {
-        page = page.child(welcome(k));
+    let page = col().w_full().h_full();
+    if history.is_empty() {
+        let head = header(s, k, "Home", "", row().child(check_button(s, k)));
+        return page.child(head).child(scroll(k, "home", col().w_full().px(EDGE).pb(36.0).child(welcome(k))));
     }
-    if let Some(last) = history.first() {
-        page = page.child(now_reading(s, k, last));
+    let find = field(
+        k,
+        "home-search",
+        &s.history_query,
+        "Filter what you read",
+        &icons::SEARCH,
+        |s| &mut s.history_query,
+        |_, _| {},
+    );
+    let tools = row().gap(12.0).items_center().child(find.w(220.0)).child(check_button(s, k));
+    let about = format!("{}, last read first", count(history.len(), "series"));
+    let page = page.child(header(s, k, "Home", about, tools));
+
+    let words = s.history_query.text.trim().to_lowercase();
+    let ids: Vec<i64> = history
+        .iter()
+        .filter(|r| r.manga.title.to_lowercase().contains(&words))
+        .map(|r| r.manga.id)
+        .collect();
+    if ids.is_empty() {
+        return page.child(empty(k, &icons::SEARCH, "Nothing here", "Nothing you read matches that.", None));
     }
-    if history.len() > 1 {
-        let cards = history[1..].iter().take(across).map(|r| place_card(s, k, size, "home", r));
-        page = page.child(shelf(k, "Keep reading", Some(Screen::History), cards.collect()));
-    }
-    if !new.is_empty() {
-        let cards = new.iter().take(across).map(|r| series_card(s, k, size, "new", r));
-        page = page.child(shelf(k, "New chapters", Some(Screen::Library), cards.collect()));
-    }
-    if !s.popular.is_empty() {
-        let cards = s.popular.iter().take(across * 2).map(|title| {
-            let open = title.clone();
-            let about = facts([title.kind_label(), title.status_label()]);
-            card(
-                s,
-                k,
-                size,
-                Card {
-                    key: format!("popular-{}", title.id),
-                    source: "",
-                    cover: &title.cover,
-                    title: &title.title,
-                    about,
-                    ..Default::default()
-                },
-            )
-            .on_press(move |s: &mut State| s.open_title(open.clone()))
-        });
-        page = page.child(shelf(k, "Popular right now", None, cards.collect()));
-    }
-    let library = s.records.values().filter(|r| r.in_library).count();
-    let about = if library == 0 { String::new() } else { format!("{} in your library", count(library, "series")) };
-    col()
-        .w_full()
-        .h_full()
-        .child(header(s, k, "Home", about, row().child(check_button(s, k))))
-        .child(scroll(k, "home", page))
+    let (across, size) = columns(room(cx));
+    // The last one read stands out, except among what was filtered.
+    let large = usize::from(words.is_empty());
+    let mut lines: Vec<Line> = ids[..large].iter().map(|id| Line::Last(*id)).collect();
+    lines.extend(ids[large..].chunks(across).map(|ids| Line::Covers(ids.to_vec())));
+    let lines = Rc::new(lines);
+    let (keys, kit) = (Rc::clone(&lines), k.clone());
+    let list = col().key("home-rows").w_full().px(EDGE).pb(20.0).growth(GrowthSpec::default()).virtual_rows(
+        lines.len(),
+        size * COVER_SHAPE + 78.0,
+        move |_: &State, i| match &keys[i] {
+            Line::Last(_) => "last".to_string().into(),
+            Line::Covers(_) => format!("row-{across}-{i}").into(),
+        },
+        move |s: &State, i| match &lines[i] {
+            Line::Last(id) => {
+                s.record(*id).map_or_else(el, |r| el().w_full().pb(26.0).child(now_reading(s, &kit, r)))
+            }
+            Line::Covers(ids) => {
+                let cards = ids.iter().filter_map(|id| Some(place_card(s, &kit, size, s.record(*id)?)));
+                row().w_full().gap(GAP).pb(GAP).items_start().children(cards.collect::<Vec<_>>())
+            }
+        },
+    );
+    page.child(scroll(k, "home", list))
 }
 
 pub fn check_button(s: &State, k: &Kit) -> El {
@@ -179,25 +194,36 @@ fn now_reading(s: &State, k: &Kit, r: &Record) -> El {
         )
 }
 
-/// A series that opens where it was left.
-fn place_card(s: &State, k: &Kit, width: f32, prefix: &str, r: &Record) -> El {
+/// A series that opens where it was left, with a way to its page in the corner.
+fn place_card(s: &State, k: &Kit, width: f32, r: &Record) -> El {
     let id = r.manga.id;
     let place = r.last.clone().unwrap_or_default();
+    let left = match r.unread() {
+        0 => "up to date".to_string(),
+        n => format!("{n} to read"),
+    };
+    let details = icon_button(&icons::INFO, "Open the series")
+        .on_press(move |s: &mut State| s.open_series(id))
+        .build(k)
+        .key(format!("home-info-{id}"));
     card(
         s,
         k,
         width,
         Card {
-            key: format!("{prefix}-{id}"),
+            key: format!("home-{id}"),
             source: &r.manga.source,
             cover: &r.manga.cover,
             title: &r.manga.title,
-            about: place.label.clone(),
-            badge: None,
+            about: facts([place.label.as_str(), left.as_str()]),
+            badge: (!r.fresh.is_empty()).then(|| format!("{} new", r.fresh.len())),
             progress: Some(place.fraction()),
         },
     )
     .on_press(move |s: &mut State| s.continue_reading(id))
+    .child(
+        el().pin(None, Some(6.0), Some(6.0), None).radius(8.0).fill(Color::BLACK.alpha(0.6)).child(details),
+    )
 }
 
 /// A series that opens its page.
