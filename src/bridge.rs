@@ -39,8 +39,8 @@ impl Trouble {
     pub fn advice(&self) -> &'static str {
         match self.kind.as_str() {
             "protected" => {
-                "This site checks for a real browser, so it can only be read there. Open it in \
-                 your browser, or find the series on another source."
+                "The site asked for a browser check. Check FlareSolverr in the source settings, \
+                 open the site in your browser, or try another source."
             }
             "browser" => "This source only works inside a web browser. Try another source.",
             "auth" => "This source needs an account. Try another source.",

@@ -623,6 +623,7 @@ fn source_options(k: &Kit, feed: &Feed) -> Option<El> {
     }
     for option in options {
         let (name, about) = match option.key.as_str() {
+            "flaresolverr" => ("FlareSolverr", "Retry browser checks using the local service on port 8191."),
             "domain" => ("Address", "Change this when the site has moved."),
             "user_agent" => ("User agent", "How the app introduces itself to the site."),
             "img_server" => ("Picture server", "Try another one when pages don't load."),

@@ -154,6 +154,8 @@ class Service(data: File) {
     private suspend fun config(source: String): JSONObject = withParser(source) { parser ->
         val keys = ArrayList<ConfigKey<*>>().also { parser.onCreateConfig(it) }
         val out = JSONArray()
+        out.put(JSONObject().put("key", "flaresolverr").put("default", "false")
+            .put("value", (settings.get(source, "flaresolverr") == "true").toString()))
         for (key in keys) {
             val item = JSONObject().put("key", key.key).put("value", parser.config[key]?.toString().orEmpty())
                 .put("default", key.defaultValue?.toString().orEmpty())

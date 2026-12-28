@@ -28,7 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 
-/** The site answered with a browser check. It is reported, never worked around. */
+/** The site answered with a browser check. Report it when the optional retry cannot help. */
 class ProtectedException(val url: String) : IOException("The site asks for a browser check")
 
 /** The source runs its site's own scripts in a web view, which this bridge does not have. */
@@ -124,6 +124,10 @@ class BridgeContext(
 
     override val parsers: ParsersBundle get() = bundles()
 
+    private val protection = ProtectionInterceptor { request ->
+        request.tag(MangaSource::class.java)?.name?.takeIf { settings.get(it, "flaresolverr") == "true" }
+    }
+
     override val httpClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .dispatcher(Dispatcher().apply { maxRequests = 96; maxRequestsPerHost = 8 })
@@ -131,7 +135,8 @@ class BridgeContext(
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .addInterceptor(SourceInterceptor())
-        .addInterceptor(ProtectionInterceptor())
+        .addInterceptor(protection)
+        .addNetworkInterceptor(protection.headers)
         .build()
 
     @Deprecated("Provide a base url")
@@ -185,20 +190,6 @@ class BridgeContext(
     ) : Interceptor.Chain by delegate {
 
         override fun request(): Request = request
-    }
-
-    private class ProtectionInterceptor : Interceptor {
-
-        override fun intercept(chain: Interceptor.Chain): Response {
-            val response = chain.proceed(chain.request())
-            if (response.code != 403 && response.code != 503) return response
-            val challenged = response.header("cf-mitigated") == "challenge" ||
-                response.peekBody(256 * 1024).string().let { "challenge-platform" in it || "challenge-error-text" in it }
-            if (!challenged) return response
-            val url = response.request.url.toString()
-            response.close()
-            throw ProtectedException(url)
-        }
     }
 
     companion object {

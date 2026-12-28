@@ -43,14 +43,33 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
 - **Anime.** Search, episodes seen, where to watch, and the manga behind it, from AniList. Anime
   isn't played in the app: its links open in your browser.
 
-Some sites ask for a real browser before they answer. The app doesn't get around that. It says so, and
-offers to open the site or look for the series elsewhere.
+Some sites ask for a browser check. You can open them in a browser, try another source, or enable
+[FlareSolverr](#optional-flaresolverr) for that source.
 
 | | |
 | --- | --- |
 | ![Home](demo/home.png) | ![Search results](demo/results.png) |
 | ![The same series on other sources](demo/alternatives.png) | ![Downloads](demo/downloads.png) |
 | ![Music while you read](demo/music.png) | ![Anime](demo/anime.png) |
+
+## Optional FlareSolverr
+
+Start [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) locally. With Docker running,
+create the container once with this command.
+
+```powershell
+docker run -d --name otaku-flaresolverr -p 127.0.0.1:8191:8191 ghcr.io/flaresolverr/flaresolverr:latest
+```
+
+In **Browse**, open a source, click its settings gear, turn on **FlareSolverr**, and retry.
+The switch defaults to off for each source. Use `docker stop otaku-flaresolverr` to stop the service
+and `docker start otaku-flaresolverr` to start it again.
+
+When an HTTPS GET encounters a recognized browser check, the app asks the local service to visit
+the site root. It keeps the clearance cookie and browser user agent in memory for that source and
+origin, then retries once. Sites that only challenge specific paths may not issue clearance at the
+root. Logins, interactive CAPTCHAs and sources that need an embedded browser may still require
+opening the website.
 
 ## Build and run
 
