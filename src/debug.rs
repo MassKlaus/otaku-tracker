@@ -1,10 +1,6 @@
-//! Opt-in debugging: a JSONL event log and a tiny localhost control server, both started by
-//! `--debug`. Nothing here runs unless the flag is given, so the normal app pays one atomic load
-//! per logged point and nothing else.
-//!
-//! The control server is deliberately small: plain HTTP/1.1 over a loopback socket, one request
-//! per connection, JSON in and out. It is a tool for driving a real window from a terminal, not
-//! an API for other software.
+//! Opt-in debugging: an event log and a small control server on this computer only, both started
+//! by `--debug`. They are for driving a real window from a terminal; without the flag nothing
+//! here runs.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,24 +10,26 @@ use std::time::Duration;
 use rune::AppHandle;
 use serde_json::{Value, json};
 
-use crate::{
-    ReadMode, ReadState, Reader, ReadingStatus, Screen, State, ZoomMode, anchor_offset, cache,
-    chapter_number,
-};
+use crate::app::{Engine, Screen, State};
+use crate::browse::Hits;
+use crate::cache;
+use crate::download::Order;
+use crate::reader::{Opening, Start};
+use crate::store::{ReadMode, Shelf};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn enable() {
+pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
 /// Appends one event to `cache/debug/log.jsonl`. No-op unless `--debug` was given.
-pub(crate) fn event(name: &str, fields: Value) {
+pub fn event(name: &str, fields: Value) {
     if !enabled() {
         return;
     }
@@ -60,7 +58,7 @@ pub(crate) fn event(name: &str, fields: Value) {
 }
 
 /// Logs every panic (including the ones caught around a page fetch) with its thread and location.
-pub(crate) fn install_panic_hook() {
+pub fn install_panic_hook() {
     if !enabled() {
         return;
     }
@@ -83,7 +81,7 @@ pub(crate) fn install_panic_hook() {
 }
 
 /// The text of a caught panic payload, for putting in a page's error.
-pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -94,7 +92,7 @@ pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Starts the control server on `127.0.0.1`, on `port` or a free one if it is taken.
-pub(crate) fn start_server(handle: AppHandle<State>, port: u16) {
+pub fn start_server(handle: AppHandle<State>, port: u16) {
     std::thread::spawn(move || {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .or_else(|_| TcpListener::bind(("127.0.0.1", 0)));
@@ -121,214 +119,223 @@ pub(crate) fn start_server(handle: AppHandle<State>, port: u16) {
 
 fn handle_http(stream: &mut TcpStream, handle: &AppHandle<State>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let Some((method, path, raw_body)) = read_request(stream)? else {
+    let Some((method, path, body)) = read_request(stream)? else {
         return respond(stream, 400, &json!({"ok": false, "error": "bad request"}));
     };
     let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
-    let body: Value = if raw_body.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&raw_body).unwrap_or(Value::Null)
-    };
-    let response = match (method.as_str(), route) {
-        ("GET", "/health") => json!({"ok": true, "app": "otaku-tracker"}),
-        ("GET", "/state") => {
-            with_state(handle, |s| ok(s)).unwrap_or_else(not_in_time)
-        }
+    let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let route = route.to_string();
+    let answer = match (method.as_str(), route.as_str()) {
         ("GET", "/log") => json!({"ok": true, "lines": tail_log(query)}),
-        ("POST", "/goto") => goto(handle, &body),
-        ("POST", "/open") => open(handle, &body),
-        ("POST", "/turn") => turn(handle, &body),
-        ("POST", "/scroll") => scroll(handle, &body),
-        ("POST", "/retry-page") => retry_page(handle, &body),
-        ("POST", "/clear-chapter") => clear_chapter(handle, &body),
-        ("POST", "/download-range") => download_range(handle, &body),
-        _ => json!({"ok": false, "error": format!("unknown route {method} {route}")}),
+        ("GET", "/state") => with_state(handle, |s| json!({"ok": true, "state": state(s)})),
+        ("POST", _) => with_state(handle, move |s| match act(s, &route[1..], &body) {
+            Ok(()) => json!({"ok": true, "state": state(s)}),
+            Err(e) => json!({"ok": false, "error": e}),
+        }),
+        _ => json!({"ok": false, "error": "no such thing"}),
     };
-    let status = if response["ok"].as_bool().unwrap_or(false) {
-        200
-    } else {
-        400
-    };
-    respond(stream, status, &response)
+    respond(stream, if answer["ok"] == true { 200 } else { 400 }, &answer)
 }
 
-fn ok(s: &State) -> Value {
-    json!({"ok": true, "state": state_json(s)})
-}
-
-fn not_in_time() -> Value {
-    json!({"ok": false, "error": "the app did not answer in time"})
-}
-
-fn goto(handle: &AppHandle<State>, body: &Value) -> Value {
-    let screen = body["screen"].as_str().unwrap_or("").to_string();
-    let entry = body["entry"].as_u64().unwrap_or(0) as usize;
-    with_state(handle, move |s| {
-        match screen.as_str() {
-            "recent" => s.screen = Screen::Recent,
-            "library" => s.screen = Screen::Library,
-            "explore" => s.screen = Screen::Explore,
-            "downloads" => {
-                s.downloaded = cache::downloaded_chapters();
-                s.screen = Screen::Downloads;
+/// Does what a person could do with the mouse.
+fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
+    let id = || with["id"].as_i64().ok_or("which id?");
+    let words = || with["words"].as_str().ok_or("which words?");
+    let by = with["by"].as_f64().unwrap_or(1.0);
+    match what {
+        "tab" => {
+            let tabs = [
+                ("home", Screen::Home),
+                ("library", Screen::Library),
+                ("browse", Screen::Browse),
+                ("anime", Screen::Anime),
+                ("history", Screen::History),
+                ("downloads", Screen::Downloads),
+                ("music", Screen::Music),
+                ("settings", Screen::Settings),
+                ("sources", Screen::Sources),
+            ];
+            let to = tabs.into_iter().find(|(name, _)| *name == words().unwrap_or_default());
+            if s.screen == Screen::Reader {
+                s.close_reader();
             }
-            "settings" => s.screen = Screen::Settings,
-            "entry" => {
-                s.ensure_reader(entry);
-                s.screen = Screen::Entry(entry);
-            }
-            other => return json!({"ok": false, "error": format!("unknown screen {other}")}),
+            s.tab(to.ok_or("no such screen")?.1);
         }
-        event("debug_goto", json!({"screen": screen}));
-        ok(s)
-    })
-    .unwrap_or_else(not_in_time)
-}
-
-fn open(handle: &AppHandle<State>, body: &Value) -> Value {
-    let entry = body["entry"].as_u64().unwrap_or(0) as usize;
-    let chapter = body["chapter"].as_f64();
-    let index = body["index"].as_u64().map(|i| i as usize);
-    let page = body["page"].as_u64().unwrap_or(0) as usize;
-    with_state(handle, move |s| {
-        s.ensure_reader(entry);
-        let picked = {
-            let Some(Reader { state: ReadState::Ready(series), .. }) = s.readers.get(&entry)
-            else {
-                return json!({"ok": false, "error": "no cached series for that entry"});
-            };
-            let picked = match (index, chapter) {
-                (Some(i), _) => Some(i),
-                (_, Some(n)) => series
-                    .chapters
-                    .iter()
-                    .position(|c| chapter_number(&c.label) == Some(n)),
-                _ => None,
-            };
-            match picked.filter(|i| *i < series.chapters.len()) {
-                Some(i) => (i, series.chapters[i].label.clone()),
-                None => return json!({"ok": false, "error": "chapter not found"}),
-            }
-        };
-        event(
-            "debug_open",
-            json!({"entry": entry, "chapter": picked.0, "label": picked.1, "page": page}),
-        );
-        s.open_chapter_at(entry, picked.0, page);
-        json!({"ok": true, "chapter": picked.0, "state": state_json(s)})
-    })
-    .unwrap_or_else(not_in_time)
-}
-
-fn turn(handle: &AppHandle<State>, body: &Value) -> Value {
-    let delta = body["delta"].as_i64().unwrap_or(1) as isize;
-    with_state(handle, move |s| {
-        s.turn_chapter(delta);
-        json!({"ok": true, "state": state_json(s)})
-    })
-    .unwrap_or_else(not_in_time)
-}
-
-fn scroll(handle: &AppHandle<State>, body: &Value) -> Value {
-    let dy = body["dy"].as_f64().unwrap_or(0.0) as f32;
-    with_state(handle, move |s| {
-        crate::scroll_by(s, dy);
-        json!({"ok": true, "state": state_json(s)})
-    })
-    .unwrap_or_else(not_in_time)
-}
-
-fn retry_page(handle: &AppHandle<State>, body: &Value) -> Value {    let asked = body["page"].as_u64().map(|p| p as usize);
-    with_state(handle, move |s| {
-        let page = asked.or_else(|| {
-            s.reading.as_ref().map(|r| {
-                if s.settings.mode == ReadMode::Webtoon {
-                    r.scroll_page.get()
-                } else {
-                    r.page
-                }
-            })
-        });
-        match page {
-            Some(page) => {
-                s.retry_page(page);
-                json!({"ok": true, "page": page, "state": state_json(s)})
-            }
-            None => json!({"ok": false, "error": "not reading"}),
+        "back" => s.back(),
+        "search" => {
+            s.query.replace_text(words()?);
+            s.tab(Screen::Browse);
+            s.start_search();
         }
-    })
-    .unwrap_or_else(not_in_time)
-}
-
-fn clear_chapter(handle: &AppHandle<State>, body: &Value) -> Value {
-    let entry = body["entry"].as_u64().map(|i| i as usize);
-    let chapter = body["chapter"].as_f64();
-    let index = body["index"].as_u64().map(|i| i as usize);
-    with_state(handle, move |s| {
-        if entry.is_none() && chapter.is_none() && index.is_none() {
-            if s.reading.is_none() {
-                return json!({"ok": false, "error": "not reading"});
-            }
-            s.refresh_chapter();
-            return json!({"ok": true, "cleared": "the open chapter"});
+        "hit" => {
+            let source = words()?;
+            let hits = s.search.iter().flat_map(|f| &f.results).find(|(name, _)| name == source);
+            let Some((_, Hits::Found(items))) = hits else { return Err("no hits there".into()) };
+            let manga = items.first().cloned().ok_or("no hits there")?;
+            s.open_found(manga);
         }
-        let entry = entry.unwrap_or(0);
-        s.ensure_reader(entry);
-        let picked = {
-            let Some(Reader { state: ReadState::Ready(series), .. }) = s.readers.get(&entry)
-            else {
-                return json!({"ok": false, "error": "no cached series for that entry"});
-            };
-            let picked = match (index, chapter) {
-                (Some(i), _) => Some(i),
-                (_, Some(n)) => series
-                    .chapters
-                    .iter()
-                    .position(|c| chapter_number(&c.label) == Some(n)),
-                _ => None,
-            };
-            match picked.filter(|i| *i < series.chapters.len()) {
-                Some(i) => series.chapters[i].url.clone(),
-                None => return json!({"ok": false, "error": "chapter not found"}),
-            }
-        };
-        cache::forget_chapter(&picked);
-        event("chapter_cache_cleared", json!({"url": picked}));
-        json!({"ok": true, "url": picked})
-    })
-    .unwrap_or_else(not_in_time)
+        "source" => s.open_source(words()?),
+        "series" => s.open_series(id()?),
+        "keep" => s.set_shelf(id()?, Some(Shelf::Reading)),
+        "reload" => s.load_series(id()?),
+        "alternatives" => s.go(Screen::Alternatives(id()?)),
+        "switch" => {
+            let source = words()?;
+            let found = s.alternatives.as_ref().ok_or("nothing was looked for")?;
+            let to = found.matches.iter().find(|m| m.manga.source == source).ok_or("not there")?;
+            let (from, to) = (found.of, to.manga.clone());
+            s.switch_to(from, to);
+        }
+        "continue" => s.continue_reading(id()?),
+        "read" => {
+            let (id, number) = (id()?, with["chapter"].as_f64().ok_or("which chapter?")?);
+            let chapters = s.record(id).map(|r| r.chapters().into_iter().cloned().collect::<Vec<_>>());
+            let mut chapters = chapters.ok_or("no such series")?.into_iter();
+            let chapter = chapters.find(|c| c.real_number() == number).ok_or("no such chapter")?;
+            let page = with["page"].as_u64().unwrap_or(0) as usize;
+            s.open_chapter(id, chapter.id, Start::Page(page, 0.0));
+        }
+        "scroll" => s.scroll_by(by as f32),
+        "share" => s.scroll_to_share(by as f32),
+        "page" => s.turn_page(by as isize),
+        "chapter" => s.turn_chapter(by as isize),
+        "bars" => s.reader_bars = by > 0.0,
+        "mode" => s.set_mode(match words()? {
+            "manga" => ReadMode::Manga,
+            "comic" => ReadMode::Comic,
+            _ => ReadMode::Webtoon,
+        }),
+        "download" => {
+            let (id, from) = (id()?, with["from"].as_f64().unwrap_or(f64::NEG_INFINITY));
+            let to = with["to"].as_f64().unwrap_or(f64::INFINITY);
+            let r = s.record(id).ok_or("no such series")?;
+            let chapters = r.chapters().into_iter().filter(|c| (from..=to).contains(&c.real_number()));
+            let chapters = chapters.cloned().collect();
+            s.download(id, chapters, false);
+        }
+        "pause" => s.order(Order::PauseAll),
+        "resume" => s.order(Order::ResumeAll),
+        "cancel" => s.order(Order::CancelAll),
+        "plugin" => {
+            s.plugin_from.replace_text(words()?);
+            s.tab(Screen::Settings);
+        }
+        "check" => s.check_for_new(true),
+        "songs" => {
+            let list = s.music.open.unwrap_or_else(|| s.new_playlist());
+            s.add_songs(list, vec![words()?.into()]);
+        }
+        "music" => s.toggle_music(),
+        "song" => s.skip_song(by as isize),
+        "seek" => s.seek_song(by),
+        "anime" => {
+            s.anime.query.replace_text(words()?);
+            s.tab(Screen::Anime);
+            s.search_anime();
+        }
+        "title" => {
+            let title = s.anime.title(id()?).cloned().ok_or("no such title")?;
+            s.open_title(title);
+        }
+        other => return Err(format!("can't {other}")),
+    }
+    Ok(())
 }
 
-fn download_range(handle: &AppHandle<State>, body: &Value) -> Value {
-    let entry = body["entry"].as_u64().unwrap_or(0) as usize;
-    let from = body["from"].as_f64();
-    let to = body["to"].as_f64();
-    with_state(handle, move |s| {
-        let (Some(from), Some(to)) = (from, to) else {
-            return json!({"ok": false, "error": "from and to are required"});
-        };
-        let (from, to) = (from.min(to), from.max(to));
-        let count = s.download_range_between(entry, from, to);
-        json!({
-            "ok": count > 0,
-            "chapters": count,
-            "error": if count == 0 { Some("no chapters in that range") } else { None },
-            "state": state_json(s),
-        })
+fn state(s: &State) -> Value {
+    json!({
+        "screen": format!("{:?}", s.screen),
+        "trail": s.trail.len(),
+        "engine": match &s.engine {
+            Engine::Starting => "starting".to_string(),
+            Engine::Ready => "ready".to_string(),
+            Engine::Failed(e) => format!("failed: {e}"),
+        },
+        "sources": s.sources.len(),
+        "plugins": s.plugins.as_ref().map(|p| {
+            let all = p.active.iter().map(|p| json!([p.id, p.sources, p.builtin, p.origin]));
+            json!({"active": all.collect::<Vec<_>>(), "problems": p.problems})
+        }),
+        "plugin_work": s.plugin_work,
+        "note": s.note.as_ref().map(|n| &n.text),
+        "checking": s.checking,
+        "music": {
+            "playing": s.music.playing,
+            "song": s.music.now.as_ref().map(|now| s.music.title(&now.song).0),
+            "playlist": s.music.now.as_ref().map(|now| now.playlist),
+            "at": s.music.player.position().at,
+            "of": s.music.player.position().seconds,
+            "unmeasured": s.music.unmeasured(),
+            "missed": s.music.player.missed(),
+            "songs": s.music.saved.songs,
+        },
+        "loading": s.loading.len(),
+        "troubles": s.troubles.iter().map(|(id, e)| (id.to_string(), json!(e.message))).collect::<serde_json::Map<_, _>>(),
+        "records": s.records.values().filter(|r| r.is_kept()).map(|r| json!({
+            "id": r.manga.id,
+            "title": r.manga.title,
+            "source": r.manga.source,
+            "in_library": r.in_library,
+            "chapters": r.manga.chapters.len(),
+            "read": r.read.len(),
+            "unread": r.unread(),
+            "fresh": r.fresh.len(),
+            "last": r.last,
+        })).collect::<Vec<_>>(),
+        "search": s.search.as_ref().map(|f| f.results.iter().map(|(name, hits)| match hits {
+            Hits::Waiting => json!([name, "waiting"]),
+            Hits::Found(items) => json!([name, items.len(), items.first().map(|m| &m.title)]),
+            Hits::Failed(e) => json!([name, e.message]),
+        }).collect::<Vec<_>>()),
+        "feed": s.feed.as_ref().map(|f| json!({
+            "source": f.source, "items": f.items.len(), "loading": f.loading, "done": f.done,
+            "trouble": f.trouble.as_ref().map(|e| &e.message),
+            "filters": f.filters.as_ref().map(|f| f.tags.len()),
+        })),
+        "alternatives": s.alternatives.as_ref().map(|a| json!({
+            "asked": a.asked, "answered": a.answered, "searching": a.searching,
+            "matches": a.matches.iter().map(|m| json!([
+                m.manga.source, m.manga.title, m.chapters, m.latest, m.has_gaps()
+            ])).collect::<Vec<_>>(),
+            "about": a.about.as_ref().map(|t| json!([t.title, t.similar.len(), t.relations.len()])),
+            "related": a.related.len(),
+        })),
+        "reading": s.reading.as_ref().map(|r| json!({
+            "series": r.series,
+            "chapter": r.chapter.label(),
+            "opening": match &r.opening {
+                Opening::Listing => "listing".to_string(),
+                Opening::Ready => "ready".to_string(),
+                Opening::Failed(e) => format!("failed: {e}"),
+            },
+            "page": r.page.get(),
+            "native": r.native.get(),
+            "pages": r.count(),
+            "at_end": r.at_end.get(),
+            "decoded": r.pixels.iter().enumerate().filter(|(_, p)| p.ready()).map(|(i, _)| i).collect::<Vec<_>>(),
+            "failed": r.failed,
+            "strip": [s.strip_width.get(), s.strip_max.get(), s.strip_height.get()],
+        })),
+        "queue": {
+            "paused": s.queue.paused, "active": s.queue.active, "queued": s.queue.queued,
+            "held": s.queue.held, "failed": s.queue.failed, "completed": s.queue.completed,
+            "jobs": s.queue.jobs.iter().map(|j| json!([j.label, format!("{:?}", j.status)])).collect::<Vec<_>>(),
+        },
+        "stored": s.cache.downloaded.len(),
+        "anime": {"results": s.anime.results.len(), "list": s.anime.list.len(), "loading": s.anime.loading},
     })
-    .unwrap_or_else(not_in_time)
 }
 
-fn with_state<T: Send + 'static>(
+fn with_state(
     handle: &AppHandle<State>,
-    f: impl FnOnce(&mut State) -> T + Send + 'static,
-) -> Option<T> {
+    f: impl FnOnce(&mut State) -> Value + Send + 'static,
+) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
     handle.update(move |s, _| {
         let _ = tx.send(f(s));
     });
-    rx.recv_timeout(Duration::from_secs(5)).ok()
+    let late = json!({"ok": false, "error": "the app did not answer in time"});
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(late)
 }
 
 fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, String, String)>> {
@@ -376,12 +383,6 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, Strin
     )))
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
     let text = body.to_string();
     let reason = match status {
@@ -418,143 +419,8 @@ fn tail_log(query: &str) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn state_json(s: &State) -> Value {
-    let entry_index = match s.screen {
-        Screen::Entry(index) => Some(index),
-        Screen::Reader => s.reading.as_ref().map(|r| r.entry),
-        _ => None,
-    };
-    let entry = entry_index
-        .and_then(|index| s.entries.get(index).map(|entry| (index, entry)))
-        .map(|(index, entry)| {
-            json!({
-                "index": index,
-                "title": entry.title,
-                "source": entry.source.name,
-                "host": entry.source.host,
-            })
-        });
-    let chapter = s.reading.as_ref().map(|reading| {
-        let (label, url, number) = s
-            .readers
-            .get(&reading.entry)
-            .and_then(|reader| match &reader.state {
-                ReadState::Ready(series) => series.chapters.get(reading.chapter).map(|chapter| {
-                    (
-                        chapter.label.clone(),
-                        chapter.url.clone(),
-                        chapter_number(&chapter.label),
-                    )
-                }),
-                _ => None,
-            })
-            .unwrap_or_else(|| (String::new(), String::new(), None));
-        json!({
-            "index": reading.chapter,
-            "label": label,
-            "url": url,
-            "number": number,
-        })
-    });
-    let reading = s.reading.as_ref().map(|reading| {
-        let pages: Vec<Value> = (0..reading.page_count)
-            .map(|index| {
-                let state = if reading.failed.contains(&index) {
-                    "failed"
-                } else if reading
-                    .pixels
-                    .get(&index)
-                    .is_some_and(|pixels| pixels.ready())
-                {
-                    "ready"
-                } else if reading.queued.contains(&index) {
-                    "queued"
-                } else {
-                    "idle"
-                };
-                json!({
-                    "index": index,
-                    "state": state,
-                    "size": reading.sizes.get(index).copied().unwrap_or((0, 0)),
-                })
-            })
-            .collect();
-        let status = match &reading.status {
-            ReadingStatus::Loading => "loading".to_string(),
-            ReadingStatus::Ready => "ready".to_string(),
-            ReadingStatus::Failed(error) => format!("failed: {error}"),
-        };
-        json!({
-            "entry": reading.entry,
-            "chapter": reading.chapter,
-            "page": reading.page,
-            "scroll_page": reading.scroll_page.get(),
-            "scroll_y": reading.scroll_y.get(),
-            "page_count": reading.page_count,
-            "status": status,
-            "error": reading.page_error,
-            "scroll_frac": s.scroll_frac.get(),
-            "scroll_max": s.scroll_max.get(),
-            "offset": anchor_offset(reading, s.strip_width.get().max(1.0)),
-            "pages": pages,
-        })
-    });
-    let mode = match s.settings.mode {
-        ReadMode::Manga => "Manga",
-        ReadMode::Comic => "Comic",
-        ReadMode::Webtoon => "Webtoon",
-    };
-    let zoom = match s.zoom {
-        ZoomMode::Original => "1:1".to_string(),
-        ZoomMode::Factor(factor) => format!("{:.0}%", factor * 100.0),
-    };
-    let download = entry_index
-        .and_then(|index| s.downloads.get(&index))
-        .map(|download| {
-            json!({
-                "running": !download.finished && download.error.is_none(),
-                "current": download.current,
-                "chapters": download.done_chapters,
-                "chapters_total": download.total_chapters,
-                "pages": download.done_pages,
-                "pages_total": download.total_pages,
-                "finished": download.finished,
-                "error": download.error,
-            })
-        });
-    let range = s.range.as_ref().map(|range| {
-        json!({
-            "entry": range.entry,
-            "from": range.from.text,
-            "to": range.to.text,
-        })
-    });
-
-    json!({
-        "screen": screen_name(s.screen),
-        "entry": entry,
-        "chapter": chapter,
-        "reading": reading,
-        "mode": mode,
-        "zoom": zoom,
-        "range": range,
-        "download": download,
-        "cache": {
-            "dir": cache::location().display().to_string(),
-            "debug_log": cache::debug_log_path().display().to_string(),
-        },
-    })
-}
-
-fn screen_name(screen: Screen) -> &'static str {
-    match screen {
-        Screen::Recent => "recent",
-        Screen::Library => "library",
-        Screen::Explore => "explore",
-        Screen::Downloads => "downloads",
-        Screen::Settings => "settings",
-        Screen::Entry(_) => "entry",
-        Screen::Source(_) => "source",
-        Screen::Reader => "reader",
-    }
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }

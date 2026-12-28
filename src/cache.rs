@@ -1,27 +1,31 @@
-//! Local cache for parsed series and their covers, so a series opens instantly and offline after
-//! the first read.
+//! Images on disk: covers, site icons, and the pages of chapters, whether downloaded to keep or
+//! only read.
 //!
-//! Files live in `%LOCALAPPDATA%\otaku-tracker\cache` on Windows, `~/.cache/otaku-tracker`
-//! elsewhere. A series is keyed by its site and the entry's title, so a stale title still finds
-//! its cache; the stored JSON carries the real page URL.
+//! Every write goes to a temporary file first and is then renamed into place, so an interrupted
+//! download or a parallel worker never leaves half a manifest or half an image behind.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::scrape::Series;
+use crate::model::{Chapter, Page};
 
-/// How long a chapter fetched for reading stays usable before it is fetched again. Explicit
-/// downloads are kept until deleted and never expire.
-pub const READ_CACHE_TTL: std::time::Duration =
-    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn dir() -> PathBuf {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(base).join("otaku-tracker").join("cache");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".cache").join("otaku-tracker");
-    }
-    PathBuf::from(".cache").join("otaku-tracker")
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long a chapter's list of pages is trusted: many sites sign their image addresses.
+const LIST_TTL_MS: u64 = 30 * 60 * 1000;
+
+pub fn dir() -> PathBuf {
+    crate::store::base().join("cache")
+}
+
+/// What a chapter's folder is named after. A full address is used as it is, which is also what
+/// older versions of the app did, so what they downloaded is still found.
+pub fn chapter_key(source: &str, chapter: &Chapter) -> String {
+    if chapter.url.starts_with("http") { chapter.url.clone() } else { format!("{source}|{}", chapter.url) }
 }
 
 /// Milliseconds since the epoch, for cache timestamps.
@@ -32,8 +36,43 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Writes `bytes` to a temp file in the same directory and atomically renames it into place.
+pub fn write_atomic(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{n}.tmp"));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            // Fallback if rename collided on Windows.
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, bytes);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Per-chapter mutex so parallel reader/download workers never clobber `index.json`.
+fn chapter_lock(url: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = hash(url);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
 /// FNV-1a, enough to name cache files.
-fn hash(s: &str) -> String {
+pub fn hash(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
         h ^= u64::from(*b);
@@ -42,80 +81,14 @@ fn hash(s: &str) -> String {
     format!("{h:016x}")
 }
 
-fn key(domain: &str, title: &str) -> String {
-    hash(&format!("{domain}\n{title}"))
+/// Where a cover is kept, by its source and address.
+pub fn cover_path(source: &str, url: &str) -> PathBuf {
+    dir().join("covers").join(format!("{}.img", hash(&format!("{source}|{url}"))))
 }
 
-fn series_path(domain: &str, title: &str) -> PathBuf {
-    dir().join("series").join(format!("{}.json", key(domain, title)))
-}
-
-fn cover_path(domain: &str, title: &str) -> PathBuf {
-    dir().join("covers").join(format!("{}.img", key(domain, title)))
-}
-
-pub fn load_series(domain: &str, title: &str) -> Option<Series> {
-    let text = std::fs::read_to_string(series_path(domain, title)).ok()?;
-    let series: Series = serde_json::from_str(&text).ok()?;
-    (!series.chapters.is_empty()).then_some(series)
-}
-
-pub fn save_series(domain: &str, title: &str, series: &Series) {
-    let path = series_path(domain, title);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string(series) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
-pub fn load_cover(domain: &str, title: &str) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(cover_path(domain, title)).ok()?;
-    (!bytes.is_empty()).then_some(bytes)
-}
-
-pub fn save_cover(domain: &str, title: &str, bytes: &[u8]) {
-    let path = cover_path(domain, title);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, bytes);
-}
-
-/// Forgets a cached series (and its cover), so the next open re-reads the site.
-pub fn forget(domain: &str, title: &str) {
-    let _ = std::fs::remove_file(series_path(domain, title));
-    let _ = std::fs::remove_file(cover_path(domain, title));
-}
-
-fn favicon_path(host: &str) -> PathBuf {
+/// Where a site's icon is kept.
+pub fn favicon_path(host: &str) -> PathBuf {
     dir().join("favicons").join(format!("{}.img", hash(host)))
-}
-
-/// A site's icon, as downloaded (PNG, ICO or whatever the site serves).
-pub fn load_favicon(host: &str) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(favicon_path(host)).ok()?;
-    (!bytes.is_empty()).then_some(bytes)
-}
-
-pub fn save_favicon(host: &str, bytes: &[u8]) {
-    let path = favicon_path(host);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, bytes);
-}
-
-/// Forgets a cached favicon, so the next load fetches it again.
-#[allow(dead_code)]
-pub fn forget_favicon(host: &str) {
-    let _ = std::fs::remove_file(favicon_path(host));
-}
-
-/// Where the cache lives, for the "cached locally" line in the UI.
-pub fn location() -> PathBuf {
-    dir()
 }
 
 /// Where the debug log and the control port live, when the app runs with `--debug`.
@@ -131,9 +104,9 @@ pub fn debug_port_path() -> PathBuf {
     debug_dir().join("port")
 }
 
-/// Bytes on disk in the cache.
-pub fn size_on_disk() -> u64 {
-    fn walk(dir: &std::path::Path, total: &mut u64) {
+/// Bytes on disk in one directory tree.
+fn dir_size(dir: &Path) -> u64 {
+    fn walk(dir: &Path, total: &mut u64) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
@@ -145,93 +118,126 @@ pub fn size_on_disk() -> u64 {
         }
     }
     let mut total = 0;
-    walk(&dir(), &mut total);
+    walk(dir, &mut total);
     total
 }
 
-fn json_path(folder: &str, key: &str) -> PathBuf {
-    dir().join(folder).join(format!("{}.json", hash(key)))
+/// How a chapter currently exists on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChapterDiskState {
+    Partial { cached: usize, total: usize },
+    /// Read before, and kept a while.
+    Cached,
+    Downloaded,
 }
 
-/// Writes an app value (settings, progress) as JSON.
-pub fn save_json<T: serde::Serialize>(folder: &str, key: &str, value: &T) {
-    let path = json_path(folder, key);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(value) {
-        let _ = std::fs::write(path, json);
-    }
+/// What the cache takes on disk, in bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    pub downloads: u64,
+    pub read_cache: u64,
+    pub other: u64,
 }
 
-/// Reads an app value back, ignoring anything unreadable.
-pub fn load_json<T: serde::de::DeserializeOwned>(folder: &str, key: &str) -> Option<T> {
-    let text = std::fs::read_to_string(json_path(folder, key)).ok()?;
-    serde_json::from_str(&text).ok()
+/// The cache at a glance, made off the window's thread so that drawing never waits for a disk.
+#[derive(Clone, Debug, Default)]
+pub struct CacheSnapshot {
+    pub downloaded: Vec<CachedChapter>,
+    pub sizes: HashMap<String, u64>,
+    pub states: HashMap<String, ChapterDiskState>,
+    pub stats: StorageStats,
 }
 
-/// Every value in one of the app's JSON folders.
-pub fn load_all<T: serde::de::DeserializeOwned>(folder: &str) -> Vec<T> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir().join(folder)) else { return out };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str(&text) {
-                out.push(value);
-            }
-        }
-    }
-    out
+fn chapter_folders() -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir().join("chapters")) else { return Vec::new() };
+    entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
 }
 
-/// Every downloaded chapter manifest on disk.
-pub fn downloaded_chapters() -> Vec<CachedChapter> {
-    let mut out = Vec::new();
-    // Each chapter lives in its own folder (`chapters/<hash>/index.json`).
-    let Ok(entries) = std::fs::read_dir(dir().join("chapters")) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path().join("index.json")) else {
+fn read_manifest(folder: &Path) -> Option<CachedChapter> {
+    serde_json::from_slice(&std::fs::read(folder.join("index.json")).ok()?).ok()
+}
+
+/// Reads what the cache holds.
+pub fn scan(ttl_days: u32) -> CacheSnapshot {
+    let mut snapshot = CacheSnapshot::default();
+    for folder in chapter_folders() {
+        let bytes = dir_size(&folder);
+        let Some(chapter) = read_manifest(&folder) else {
+            snapshot.stats.read_cache += bytes;
             continue;
         };
-        if let Ok(chapter) = serde_json::from_str::<CachedChapter>(&text) {
-            out.push(chapter);
+        let total = chapter.pages.len();
+        let present = chapter.pages_on_disk();
+        let complete = total > 0 && present == total;
+        let state = if complete && chapter.downloaded {
+            Some(ChapterDiskState::Downloaded)
+        } else if !chapter.is_fresh(ttl_days) || present == 0 {
+            None
+        } else if complete {
+            Some(ChapterDiskState::Cached)
+        } else {
+            Some(ChapterDiskState::Partial { cached: present, total })
+        };
+        if let Some(state) = state {
+            snapshot.states.insert(chapter.url.clone(), state);
+        }
+        if state == Some(ChapterDiskState::Downloaded) {
+            snapshot.stats.downloads += bytes;
+            snapshot.sizes.insert(chapter.url.clone(), bytes);
+            snapshot.downloaded.push(chapter);
+        } else {
+            snapshot.stats.read_cache += bytes;
         }
     }
-    // Only what is actually complete: a manifest without its pages isn't a download.
-    out.retain(|c| {
-        c.downloaded && !c.pages.is_empty() && c.pages.iter().all(|p| page_path(&c.url, &p.file).is_file())
+    snapshot.stats.other = ["covers", "favicons", "debug"].iter().map(|d| dir_size(&dir().join(d))).sum();
+    snapshot.downloaded.sort_by(|a, b| {
+        let number = |c: &CachedChapter| {
+            c.chapter.as_ref().map(Chapter::real_number).or_else(|| crate::model::stated_number(&c.label))
+        };
+        a.series
+            .to_lowercase()
+            .cmp(&b.series.to_lowercase())
+            .then_with(|| number(a).unwrap_or(f64::MAX).total_cmp(&number(b).unwrap_or(f64::MAX)))
+            .then_with(|| a.label.cmp(&b.label))
     });
-    // Older manifests predate the series field; the cached series pages know it.
-    let series: Vec<Series> = load_all("series");
-    for chapter in &mut out {
-        if !chapter.series.is_empty() {
-            continue;
-        }
-        if let Some(found) = series.iter().find(|s| s.chapters.iter().any(|c| c.url == chapter.url)) {
-            chapter.series = found.title.clone();
+    snapshot
+}
+
+/// Deletes the chapters that were only read, keeping the downloaded ones. Returns how many went.
+pub fn clear_read_cache() -> usize {
+    remove_chapters(|chapter| chapter.is_none_or(|c| !(c.downloaded && c.is_complete())))
+}
+
+/// Deletes the read chapters that have been kept long enough.
+pub fn prune_expired(ttl_days: u32) -> usize {
+    remove_chapters(|chapter| chapter.is_some_and(|c| !c.is_fresh(ttl_days)))
+}
+
+fn remove_chapters(condemned: impl Fn(Option<&CachedChapter>) -> bool) -> usize {
+    chapter_folders()
+        .into_iter()
+        .filter(|folder| condemned(read_manifest(folder).as_ref()))
+        .filter(|folder| std::fs::remove_dir_all(folder).is_ok())
+        .count()
+}
+
+/// Deletes covers nobody has looked at for a while, so browsing doesn't fill the disk.
+pub fn prune_covers(days: u64) {
+    let Ok(entries) = std::fs::read_dir(dir().join("covers")) else { return };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age.as_millis() as u64 > days * DAY_MS);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
-    out.sort_by(|a, b| a.series.cmp(&b.series).then_with(|| a.label.cmp(&b.label)));
-    out
 }
 
-/// Bytes one downloaded chapter takes on disk.
-pub fn chapter_size(chapter: &CachedChapter) -> u64 {
-    chapter
-        .pages
-        .iter()
-        .filter_map(|p| std::fs::metadata(page_path(&chapter.url, &p.file)).ok())
-        .map(|m| m.len())
-        .sum()
-}
-
-/// One page image of a downloaded chapter.
+/// One page of a chapter on disk.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChapterPage {
     pub file: String,
@@ -239,24 +245,30 @@ pub struct ChapterPage {
     pub h: u32,
 }
 
-/// A downloaded chapter: where it came from, and its pages on disk.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A chapter on disk: where it came from, and its pages.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CachedChapter {
+    /// The chapter's key: see [`chapter_key`].
     pub url: String,
     pub label: String,
-    /// The series it belongs to; empty for manifests written before it was recorded.
     #[serde(default)]
     pub series: String,
-    pub pages: Vec<ChapterPage>,
-    /// The page image URLs, in order, so a half-read chapter can resume without re-reading the
-    /// chapter page. Empty for manifests written before streaming.
     #[serde(default)]
-    pub sources: Vec<String>,
-    /// When the pages were fetched, in milliseconds since the epoch. Explicit downloads ignore it.
+    pub series_id: i64,
+    /// The source it was read from, or empty in what older versions of the app wrote.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub chapter: Option<Chapter>,
+    pub pages: Vec<ChapterPage>,
+    /// Where each page comes from, so half a chapter can go on where it stopped.
+    #[serde(default)]
+    pub refs: Vec<Page>,
+    /// When it was fetched, in milliseconds since the epoch.
     #[serde(default)]
     pub fetched: u64,
-    /// An explicit download: kept until deleted, never expired by the reading cache. Older
-    /// manifests predate the reading cache, so they default to downloaded.
+    /// Kept until deleted. Manifests from before there was a reading cache don't say, and all of
+    /// those were downloads.
     #[serde(default = "downloaded_by_default")]
     pub downloaded: bool,
 }
@@ -266,170 +278,223 @@ fn downloaded_by_default() -> bool {
 }
 
 impl CachedChapter {
-    /// Whether this manifest is still usable: an explicit download, or fetched within the week.
-    pub fn is_fresh(&self) -> bool {
+    pub fn is_fresh(&self, ttl_days: u32) -> bool {
         self.downloaded
             || self.fetched == 0
-            || now_ms().saturating_sub(self.fetched) < READ_CACHE_TTL.as_millis() as u64
+            || now_ms().saturating_sub(self.fetched) < u64::from(ttl_days.max(1)) * DAY_MS
+    }
+
+    /// Whether the addresses of its pages can still be expected to work.
+    pub fn has_live_refs(&self) -> bool {
+        self.refs.len() == self.pages.len()
+            && !self.refs.is_empty()
+            && now_ms().saturating_sub(self.fetched) < LIST_TTL_MS
+    }
+
+    pub fn pages_on_disk(&self) -> usize {
+        self.pages.iter().filter(|p| page_path(&self.url, &p.file).is_file()).count()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.pages.is_empty() && self.pages_on_disk() == self.pages.len()
     }
 }
 
-fn chapter_dir(url: &str) -> PathBuf {
-    dir().join("chapters").join(hash(url))
+/// The file a page is kept in.
+pub fn page_file(index: usize) -> String {
+    format!("{index:04}.img")
 }
 
-pub fn chapter_meta_path(url: &str) -> PathBuf {
-    chapter_dir(url).join("index.json")
+fn chapter_dir(key: &str) -> PathBuf {
+    dir().join("chapters").join(hash(key))
 }
 
-pub fn page_path(chapter_url: &str, file: &str) -> PathBuf {
-    chapter_dir(chapter_url).join("pages").join(file)
-}
-
-#[allow(dead_code)] // the tests use it to check completeness
-pub fn has_chapter(url: &str) -> bool {
-    load_chapter(url).is_some()
+pub fn page_path(key: &str, file: &str) -> PathBuf {
+    chapter_dir(key).join("pages").join(file)
 }
 
 /// The manifest as written, even when only some of its pages are on disk.
-pub fn load_manifest(url: &str) -> Option<CachedChapter> {
-    let text = std::fs::read_to_string(chapter_meta_path(url)).ok()?;
-    serde_json::from_str(&text).ok()
+pub fn load_manifest(key: &str) -> Option<CachedChapter> {
+    read_manifest(&chapter_dir(key))
 }
 
-pub fn load_chapter(url: &str) -> Option<CachedChapter> {
-    let chapter = load_manifest(url)?;
-    let complete = !chapter.pages.is_empty()
-        && chapter.pages.iter().all(|p| page_path(url, &p.file).is_file());
-    complete.then_some(chapter)
+/// A chapter that can be read from disk alone.
+pub fn load_complete(key: &str, ttl_days: u32) -> Option<CachedChapter> {
+    load_manifest(key).filter(|c| c.is_complete() && c.is_fresh(ttl_days))
 }
 
-/// A complete chapter still inside the reading cache's week (or an explicit download).
-pub fn load_fresh_chapter(url: &str) -> Option<CachedChapter> {
-    let chapter = load_chapter(url)?;
-    chapter.is_fresh().then_some(chapter)
+pub fn is_downloaded(key: &str) -> bool {
+    load_manifest(key).is_some_and(|c| c.downloaded && c.is_complete())
 }
 
-#[allow(dead_code)] // handy when filtering chapters by what is already cached
-pub fn has_fresh_chapter(url: &str) -> bool {
-    load_fresh_chapter(url).is_some()
+fn write_manifest(chapter: &CachedChapter) {
+    if let Ok(json) = serde_json::to_vec(chapter) {
+        write_atomic(&chapter_dir(&chapter.url).join("index.json"), &json);
+    }
 }
 
 pub fn save_chapter(chapter: &CachedChapter) {
-    let path = chapter_meta_path(&chapter.url);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string(chapter) {
-        let _ = std::fs::write(path, json);
+    let lock = chapter_lock(&chapter.url);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    write_manifest(chapter);
+}
+
+/// Writes a manifest for reading, without turning a download into something that expires.
+pub fn save_chapter_for_reading(chapter: &CachedChapter) {
+    let lock = chapter_lock(&chapter.url);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let downloaded = load_manifest(&chapter.url).is_some_and(|c| c.downloaded);
+    write_manifest(&CachedChapter { downloaded: downloaded || chapter.downloaded, ..chapter.clone() });
+}
+
+/// Records the size of one page once it is known.
+pub fn note_page_size(key: &str, page: usize, w: u32, h: u32) {
+    let lock = chapter_lock(key);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut chapter) = load_manifest(key) else { return };
+    let Some(slot) = chapter.pages.get_mut(page) else { return };
+    if (slot.w, slot.h) != (w, h) {
+        (slot.w, slot.h) = (w, h);
+        write_manifest(&chapter);
     }
 }
 
-pub fn write_page(chapter_url: &str, file: &str, bytes: &[u8]) {
-    let path = page_path(chapter_url, file);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+pub fn read_page(key: &str, file: &str) -> Option<Vec<u8>> {
+    std::fs::read(page_path(key, file)).ok().filter(|bytes| !bytes.is_empty())
+}
+
+pub fn remove_page(key: &str, file: &str) {
+    let _ = std::fs::remove_file(page_path(key, file));
+}
+
+pub fn forget_chapter(key: &str) {
+    let lock = chapter_lock(key);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::fs::remove_dir_all(chapter_dir(key));
+}
+
+/// Takes the page the bridge just wrote beside its final place: only a whole image moves there.
+pub fn accept_page(key: &str, file: &str, arrived: &Path) -> Result<(u32, u32), String> {
+    let checked = std::fs::read(arrived).map_err(|e| e.to_string()).and_then(|bytes| crate::picture::validate(&bytes));
+    match checked {
+        Ok(size) => {
+            std::fs::rename(arrived, page_path(key, file)).map_err(|e| format!("could not save the page: {e}"))?;
+            Ok(size)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(arrived);
+            Err(e)
+        }
     }
-    let _ = std::fs::write(path, bytes);
 }
 
-pub fn read_page(chapter_url: &str, file: &str) -> Option<Vec<u8>> {
-    std::fs::read(page_path(chapter_url, file)).ok()
+/// A name for a page on its way in, unlike any other download of the same page.
+pub fn arriving_path(key: &str, file: &str) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    page_path(key, &format!(".{file}.{}.{n}.new", std::process::id()))
 }
 
-#[allow(dead_code)] // kept for the delete-download action
-pub fn forget_chapter(url: &str) {
-    let _ = std::fs::remove_dir_all(chapter_dir(url));
+#[cfg(test)]
+pub fn write_page(key: &str, file: &str, bytes: &[u8]) {
+    write_atomic(&page_path(key, file), bytes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn keys_are_stable_and_distinct() {
-        assert_eq!(key("a.org", "Title"), key("a.org", "Title"));
-        assert_ne!(key("a.org", "Title"), key("b.org", "Title"));
-        assert_ne!(key("a.org", "Title"), key("a.org", "Other"));
-        assert_eq!(hash("x").len(), 16);
-    }
-
-    #[test]
-    fn series_round_trip() {
-        let (d, t) = ("test.invalid", &format!("round-trip {}", std::process::id()));
-        forget(d, t);
-        assert!(load_series(d, t).is_none());
-        let series = Series {
-            url: "https://test.invalid/manga/x".into(),
-            title: "X".into(),
-            cover: "https://test.invalid/x.jpg".into(),
-            chapters: vec![crate::scrape::Chapter { label: "Chapter 1".into(), url: "https://test.invalid/c/1".into() }],
-        };
-        save_series(d, t, &series);
-        assert_eq!(load_series(d, t).as_ref(), Some(&series));
-        forget(d, t);
-        assert!(load_series(d, t).is_none());
-    }
-
-    #[test]
-    fn chapter_round_trip_needs_its_pages() {
-        let url = format!("https://test.invalid/c/{}", std::process::id());
-        forget_chapter(&url);
-        assert!(!has_chapter(&url));
-
-        let chapter = CachedChapter {
-            url: url.clone(),
-            label: "Chapter 1".into(),
-            series: "Test".into(),
-            pages: vec![ChapterPage { file: "0000.img".into(), w: 2, h: 2 }],
-            sources: vec!["https://test.invalid/c/1/0000.jpg".into()],
+    fn chapter(name: &str, pages: usize, downloaded: bool) -> CachedChapter {
+        CachedChapter {
+            url: format!("TEST|/{name}/{}", std::process::id()),
+            label: name.into(),
+            pages: (0..pages).map(|i| ChapterPage { file: page_file(i), w: 2, h: 2 }).collect(),
             fetched: now_ms(),
-            downloaded: false,
-        };
-        save_chapter(&chapter);
-        assert!(!has_chapter(&url), "a manifest without its pages isn't a download");
-
-        write_page(&url, "0000.img", &[1, 2, 3, 4]);
-        assert!(has_chapter(&url));
-        let loaded = load_chapter(&url).expect("the chapter loads");
-        assert_eq!(loaded.pages.len(), 1);
-        assert_eq!(read_page(&url, "0000.img").as_deref(), Some(&[1, 2, 3, 4][..]));
-
-        forget_chapter(&url);
-        assert!(load_chapter(&url).is_none());
+            downloaded,
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn read_cache_expires_after_a_week_but_downloads_do_not() {
-        let url = format!("https://test.invalid/ttl/{}", std::process::id());
-        forget_chapter(&url);
-        write_page(&url, "0000.img", &[1, 2, 3, 4]);
-        let page = ChapterPage { file: "0000.img".into(), w: 2, h: 2 };
+    fn a_manifest_without_its_pages_is_not_a_download() {
+        let _dir = crate::testing::data_dir();
+        let c = chapter("needs-pages", 1, true);
+        save_chapter(&c);
+        assert!(!is_downloaded(&c.url));
+        write_page(&c.url, "0000.img", &[1, 2, 3, 4]);
+        assert!(is_downloaded(&c.url));
+        assert_eq!(load_complete(&c.url, 7), Some(c.clone()));
+        forget_chapter(&c.url);
+        assert!(load_manifest(&c.url).is_none());
+    }
 
-        let fresh = CachedChapter {
-            url: url.clone(),
-            label: "Chapter 1".into(),
-            series: "Test".into(),
-            pages: vec![page.clone()],
-            sources: Vec::new(),
-            fetched: now_ms(),
-            downloaded: false,
-        };
-        save_chapter(&fresh);
-        assert!(load_fresh_chapter(&url).is_some(), "a just-read chapter is cached");
+    #[test]
+    fn read_chapters_expire_and_downloads_do_not() {
+        let _dir = crate::testing::data_dir();
+        let mut c = chapter("ttl", 1, false);
+        write_page(&c.url, "0000.img", &[1]);
+        c.fetched = now_ms() - 8 * DAY_MS;
+        save_chapter(&c);
+        assert!(load_complete(&c.url, 7).is_none());
+        assert!(load_complete(&c.url, 30).is_some());
+        c.downloaded = true;
+        save_chapter(&c);
+        assert!(load_complete(&c.url, 7).is_some());
+        save_chapter_for_reading(&CachedChapter { downloaded: false, ..c.clone() });
+        assert!(is_downloaded(&c.url), "reading a download keeps it one");
+    }
 
-        let stale = CachedChapter {
-            fetched: now_ms() - READ_CACHE_TTL.as_millis() as u64 - 1,
-            ..fresh.clone()
-        };
-        save_chapter(&stale);
-        assert!(load_chapter(&url).is_some(), "the files are still there");
-        assert!(load_fresh_chapter(&url).is_none(), "but they are a week old");
+    #[test]
+    fn clearing_the_cache_keeps_downloads() {
+        let _dir = crate::testing::data_dir();
+        let (kept, gone) = (chapter("kept", 1, true), chapter("gone", 1, false));
+        for c in [&kept, &gone] {
+            write_page(&c.url, "0000.img", &[1]);
+            save_chapter(c);
+        }
+        let before = scan(7);
+        assert_eq!(before.states[&gone.url], ChapterDiskState::Cached);
+        clear_read_cache();
+        assert!(is_downloaded(&kept.url));
+        assert!(load_manifest(&gone.url).is_none());
+        assert_eq!(scan(7).downloaded, [kept]);
+    }
 
-        let download = CachedChapter { downloaded: true, ..stale };
-        save_chapter(&download);
-        assert!(load_fresh_chapter(&url).is_some(), "an explicit download never expires");
+    #[test]
+    fn manifests_of_older_versions_are_downloads() {
+        let old = r#"{"url":"https://x.test/1","label":"Chapter 1","series":"X","pages":[],"sources":["a"]}"#;
+        let c: CachedChapter = serde_json::from_str(old).unwrap();
+        assert!(c.downloaded && c.refs.is_empty() && !c.has_live_refs());
+    }
 
-        forget_chapter(&url);
+    #[test]
+    fn a_page_that_is_no_image_never_reaches_its_place() {
+        let _dir = crate::testing::data_dir();
+        let c = chapter("bad-page", 1, false);
+        let arrived = arriving_path(&c.url, "0000.img");
+        write_atomic(&arrived, b"<html>no</html>");
+        assert!(accept_page(&c.url, "0000.img", &arrived).is_err());
+        assert!(!arrived.exists() && !page_path(&c.url, "0000.img").exists());
+    }
+
+    #[test]
+    fn full_addresses_are_their_own_key() {
+        let mut c = Chapter { url: "https://x.test/1".into(), ..Default::default() };
+        assert_eq!(chapter_key("X", &c), "https://x.test/1");
+        c.url = "/1".into();
+        assert_eq!(chapter_key("X", &c), "X|/1");
+    }
+
+    #[test]
+    fn parallel_writers_never_leave_half_a_file() {
+        let _dir = crate::testing::data_dir();
+        let path = dir().join("race.bin");
+        std::thread::scope(|scope| {
+            for n in 0..8u8 {
+                let path = path.clone();
+                scope.spawn(move || (0..20).for_each(|_| write_atomic(&path, &[n; 4096])));
+            }
+        });
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() == 4096 && bytes.iter().all(|b| *b == bytes[0]));
     }
 }

@@ -1,0 +1,44 @@
+# Builds a standalone Linux x86_64 single binary against Ubuntu 22.04 (glibc 2.35)
+# with an embedded Eclipse Temurin 21 minimal jlink runtime.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/opt/jdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    ca-certificates \
+    curl \
+    git \
+    pkg-config \
+    libasound2-dev \
+    libfontconfig1-dev \
+    libwayland-dev \
+    libx11-dev \
+    libxcb1-dev \
+    libxcursor-dev \
+    libxi-dev \
+    libxkbcommon-dev \
+    libxkbcommon-x11-dev \
+    libxrandr-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install latest stable Rust matching Cargo.lock / Rune requirements.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+
+# Download Eclipse Temurin 21 LTS (Linux x64) and build the minimal jlink runtime archive once.
+# Temurin is built against an old glibc baseline so the extracted runtime works across Linux distros.
+RUN mkdir -p /opt/jdk /opt/bundle \
+    && curl -fSL "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+       | tar -xz -C /opt/jdk --strip-components=1 \
+    && /opt/jdk/bin/jlink \
+       --add-modules java.base,java.desktop,java.instrument,java.logging,java.management,java.naming,java.net.http,java.scripting,java.sql,java.xml,jdk.charsets,jdk.crypto.ec,jdk.unsupported,jdk.zipfs \
+       --strip-debug --no-header-files --no-man-pages --compress zip-6 \
+       --output /opt/bundle/linux-runtime \
+    && tar -czf /opt/bundle/linux-runtime.tar.gz -C /opt/bundle/linux-runtime . \
+    && rm -rf /opt/bundle/linux-runtime /opt/jdk
+
+WORKDIR /src

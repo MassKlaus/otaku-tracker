@@ -1,264 +1,133 @@
+<img src="assets/icon.png" width="112" alt="Otaku Tracker icon">
+
 # Otaku Tracker
 
-A personal tracker for anime, webtoons/manhwa/manga, and anything else I want to log by hand — all kept in sync in one place.
+A desktop reader for manga, manhwa, manhua and comics. It finds series on many sites, keeps a library
+with your place in each, downloads chapters to read without a connection, finds the same series
+elsewhere when a site falls behind, and keeps a list of the anime you watch.
 
-![The library card list, dark](demo/library.png)
+> **This project was fully vibe coded.** The code, the icon and this page were written by an AI
+> (Claude), steered by a person who asked for things and tried them out. Expect rough edges, and read
+> the code before you rely on it.
 
-## Goals
+![A series and its chapters](demo/series.png)
 
-- **Unified library**: anime + webtoons + manuals/other media in one collection, with progress (episodes/chapters), status, ratings, notes, tags.
-- **Sync**: one source of truth across devices; pull/merge data from external trackers instead of re-entering it.
-- **Site integration**: pull from scanlation sites (latest chapters, read links) and anime streaming sites so episodes/chapters can be opened and watched/read directly from the tracker.
-- **Manual mode**: add anything by hand when there's no site or API to pull from.
+## What it does
 
-## Constraints / open questions
+- **Sources and plugins.** The sites come from the parsers of
+  [Kotatsu](https://github.com/Kotatsu-Redo/kotatsu-parsers-redo), the ones Futon builds on: about
+  1400 sources, 320 of them English or in several languages and not only for adults. Newer parsers
+  install from Settings, and so do other plugins made for Kotatsu or Futon.
+- **Browse.** One search asks all your pinned sources at once. Each source also has its own lists,
+  orders, genres and settings, such as another address when a site has moved. A pasted link to a
+  series opens it.
+- **Library and Home.** Shelves, sorting, and what is new since you last read. Home continues where
+  you stopped.
+- **Reader.** A strip to scroll for webtoons, or pages turning right to left or left to right. Zoom,
+  full screen, the next chapters fetched ahead, and your place kept to the page.
+- **Downloads.** The next few unread chapters, all of them, or a range such as `20-25, 30-`. The queue
+  can be paused, reordered and retried, and goes on after a restart.
+- **History.** What you read, day by day.
+- **Find on other sources.** Looks for a series on every source in your languages, says which are ahead
+  and which have gaps, and switches to one with your place and read chapters kept. It also shows
+  similar series and the anime made from it.
+- **Music while you read.** Playlists of the songs on your computer, for manga, manhwa, manhua,
+  comics, or a single series. They start with a chapter, stop when it is closed, and go on where they
+  were. Each has its own volume, bass, middle and treble, and blend between songs. Songs are measured
+  once and made equally loud without squashing them. MP3, FLAC, M4A, OGG, Opus and WAV are read.
+- **Anime.** Search, episodes seen, where to watch, and the manga behind it, from AniList. Anime
+  isn't played in the app: its links open in your browser.
 
-- Which external trackers to sync with (AniList, MAL, Kitsu, Mangaupdates, ...)?
-- Desktop-first (OpenCode desktop app) vs. also mobile?
-- Local-first storage (SQLite) with optional cloud sync, vs. hosted backend?
-- Legal/practical limits around scraping streaming and scanlation sites: prefer RSS/API/legitimate sources, store links only, no hosting of content.
+Some sites ask for a real browser before they answer. The app doesn't get around that. It says so, and
+offers to open the site or look for the series elsewhere.
 
-## Stack
+| | |
+| --- | --- |
+| ![Home](demo/home.png) | ![Search results](demo/results.png) |
+| ![The same series on other sources](demo/alternatives.png) | ![Downloads](demo/downloads.png) |
+| ![Music while you read](demo/music.png) | ![Anime](demo/anime.png) |
 
-GUI first: the app is a native [Rune](https://github.com/anomalyco/rune) window, not a web app in a shell.
-Rune draws, lays out, animates and renders everything itself (GPU), so there is no HTML or CSS layer —
-`src/main.rs` is the whole UI, built from `col()`, `row()`, `el()` and `text()`.
+## Build and run
 
-- Rune is pre-release, so `Cargo.toml` pins a `dev` rev; `dev` is never rewritten, so the pin stays valid.
-- Rune builds against patched copies of four published crates. A dependency's `[patch]` doesn't apply
-  to the workspace that depends on it, so this repo carries `vendor/` (the copies from the pinned
-  rev, with their `.patch` files) and the matching `[patch.crates-io]` block.
+It needs Rust, Gradle, CMake, and a JDK of version 17 or newer. On Linux also the ALSA headers.
 
-## Run
-
-```sh
-cargo run           # open the window
-cargo test          # headless view + parser tests
-cargo test -- --ignored   # the three tests that hit demonicscans.org live
-cargo run -- --snap demo/library.png --scene library        # render headlessly
-cargo run -- --snap demo/recent.png --scene recent
-cargo run -- --snap demo/downloads.png --scene downloads
-cargo run -- --snap demo/settings.png --scene settings
-cargo run -- --snap demo/explore-grid.png --scene explore-grid
-cargo run -- --snap demo/entry.png --scene entry
-cargo run -- --snap demo/explore.png --scene explore
-cargo run -- --snap demo/source.png --scene source
-
-cargo run -- --snap demo/reader.png --scene reader
+```powershell
+pwsh scripts/build.ps1            # builds into dist/, and uses the Java that is installed
+pwsh scripts/build.ps1 -Runtime   # puts a small Java of its own next to the app
 ```
 
-Scenes live in `main()`'s `AppSpec`, one per screen; the `source` scene fakes its page so the
-snapshot doesn't depend on the network, and `entry` uses the cached cover when the live test has
-downloaded it.
+`dist/` can be moved anywhere as a whole. To work on the app:
 
-## Screens
+```powershell
+cd bridge; gradle shadowJar; cd ..   # the source engine, once and after changing it
+cargo run
+cargo test
+cargo run -- --snap demo/home.png --scene home   # draws a screen without a window
+```
 
-A floating vertical rail of icons on the left — **Recent**, **Library**, **Explore**, **Downloads**,
-**Settings** — a rounded card a small step in from the window edge, with the settings chip and the
-appearance toggle at the top right of the content.
+The scenes are listed in `src/scenes.rs`. They are made up, so they need no network.
 
-**Recent** — where you left off: one row per series in progress (cover, chapter, page), pressing it
-resumes at that page. Progress is written to the cache folder as you read.
+## Keys
 
-**Library** — your entries as cards. Pressing a card opens the entry: cover, title, media,
-description, where it came from, **Open on site**, and — for a source with a scraper — the whole
-**chapter list**, parsed from the series page.
+| Anywhere | |
+| --- | --- |
+| `Ctrl` and a number | Go to a tab |
+| `Ctrl` `F` | Search |
+| `F5` | Refresh |
+| `F11` | Full screen, and back |
+| `Esc`, `Alt` `Left` | Back |
 
-**Read** opens any chapter, downloaded or not. The reader first fetches the chapter's page list,
-then streams the images one at a time as you reach them, writing each page to the local cache; a
-chapter fetched this way is kept for a week and fetched again once it is older. **Choose chapters…**
-opens the download range panel: type a **From** and **To** chapter number (in either order), with
-**Next 5**, **Next 10**, **Unread** and **All** presets, a live count of the chapters the range
-covers, and **Cancel** / **Download range**. Everything at or below your read watermark counts as
-read (rows below it are dimmed and say **Re-read**), so the **Unread** preset starts at the next
-chapter you have not reached. Page images are fetched four at a time on worker threads, written
-under the local cache, and the progress line counts chapters and pages. One batch runs per entry (a
-second press is ignored while it runs), so progress never restarts mid-batch. Explicit downloads are
-kept until deleted. **Chapter next/previous follow reading order** (lowest chapter number first),
-not the site's newest-first list order, and a downloaded next chapter opens from its cache instead
-of the network. The reader offers three layouts: **Manga** (one whole page, right to left),
-**Comic** (one whole page, left to right) and **Webtoon** (the default): every page of the chapter in
-one continuous vertical scroll. Each page is a box of its real proportions with a Page N - loading...
-placeholder, so the scroll length is right before anything decodes and you can see what is still
-coming. The strip is a clipped box whose content the app positions itself: wheel deltas, the **Scroll
-up** / **Scroll down** buttons and Up/Down/Page keys move an offset (clamped to the content), and the
-page at that offset is what queues the next eight pages, fetched and decoded one at a time. The
-scroll position is anchored to the page under the top edge and the **same row in that page's own
-pixels**, so when a streamed page's real height arrives the viewport stays on the same part of the
-image instead of jumping; it is recalculated instantly, with no animation. Pages more than fifteen
-behind are released. Arrow keys turn pages, `Left` is next in manga mode, and `Escape` closes the
-reader. **Refresh** re-reads the series from the site.
+| Reading | |
+| --- | --- |
+| `Space`, `Page Down`, arrows | On through the chapter |
+| `N`, `P` | Next and previous chapter |
+| `+`, `-`, `0`, `1` | Zoom in, out, to fit, and to the size of the original |
+| `F` | Full screen |
+| `M` | Pause the music, or go on |
+| `H`, or a press in the middle | Show or hide the bars |
 
-Reading is its own full-window mode: the app's tabs, header and settings are hidden, and the page sits
-on a dark backdrop with a **‹** back bubble top-left and a floating rail of round buttons on the right
-— chapter prev/next, **↺** clear this chapter's cache and fetch it again, scroll up/down, zoom
-**− / % / +**, **1:1**, and the Manga / Comic / Webtoon switches (the active one is filled). `Escape`
-also goes back. Zoom steps through fixed stops from 10% to 300%, and **1:1** shows the page at its own
-pixel size for full detail. The scroll position is kept as a fraction of the strip, so zooming in or
-out holds your place.
+## How it works
 
-**Explore** — all 658 catalog sites, searchable by name, host, kind, locale or catalog, in two
-display forms: a **List** of rows, or **Icons** — a grid of site favicons with the name underneath.
-Each site's `/favicon.ico` (or a 64 px copy from Google's favicon service) is fetched by one of four
-workers, cached under `favicons/`, and shown as it lands; a letter stands in until then. Only the
-icons on screen (plus a screenful of buffer) are fetched, so scrolling the catalog doesn't request
-all 658 at once. Pressing a site opens its page:
+The window is a native [Rune](https://github.com/anomalyco/rune) app in Rust. Kotatsu's parsers are
+Kotlin, so they run in a second process, the source engine in `bridge/`, which the app starts and stops
+by itself. The two exchange a line of JSON for each question and answer. Published parsers are made
+for Android, and the engine turns them back into classes a desktop Java can load.
 
-- With a scraper (DemonicScans today) it fetches the site's **latest updates** on a worker thread
-  and lists them — title, newest chapter, and a press to open the series on the site. Retry is
-  offered when the fetch fails.
-- Without one it says so, and shows what the catalog knows instead of pretending.
+Updates of the parsers are only installed when their signature is that of the parsers' project. Any
+other plugin is a program that runs with your rights, and the app asks before it installs one.
 
-**Downloads** — every chapter stored locally: series, chapter, page count, size, with **Delete** per
-row and a press to read it. The header totals what the cache holds.
+| Place | What is there |
+| --- | --- |
+| `bridge/` | The source engine: plugins, sources, requests to sites |
+| `src/bridge.rs` | Starts the engine and talks to it |
+| `src/app.rs`, `library.rs`, `browse.rs`, `anime.rs`, `reader.rs` | The app's state and what can be done with it |
+| `src/ui/` | The screens |
+| `src/download.rs`, `reader_loader.rs`, `fetch.rs` | The queue, the pages of the open chapter, and getting a page |
+| `src/music.rs`, `audio.rs` | Playlists and what plays when; decoding, levelling and mixing |
+| `src/store.rs`, `cache.rs` | What is remembered, and the images on disk |
+| `src/migrate.rs` | Brings over what the first version of the app kept |
+| `assets/` | The icon: `icon.svg` is the original, the others are made from it |
+| `scripts/survey.py` | Tries every English source and says which ones work |
+| `vendor/` | The patched crates that Rune needs, as a dependency's patches don't reach the app using it |
 
-**Settings** — the defaults every screen starts from: appearance (auto/dark/light), reading layout,
-default download count, and the cache folder with its size. Saved to the cache folder.
+Everything is kept in `%LOCALAPPDATA%\otaku-tracker`: `data` has the library, history, settings,
+playlists and plugins, and `cache` has covers and pages, downloads included. `OTAKU_DATA` moves it, for trying things
+without touching the real one.
 
 ## Debugging
 
-`cargo run -- --debug` starts the app and a small control server on loopback (port 8765, or the next
-free one; `--debug-port N` picks another). The port is printed at startup and written to
-`%LOCALAPPDATA%\otaku-tracker\cache\debug\port`. The server is off unless `--debug` is given and
-never listens on anything but `127.0.0.1`.
+`cargo run -- --debug` also starts a control server on `127.0.0.1`, on port 8765 or the next free one
+(`--debug-port` picks another), and writes what happens to `cache\debug\log.jsonl`.
 
-The same flag writes `cache/debug/log.jsonl`: chapter opens, the page-list fetch, every page fetch
-(URL, cache hit, bytes, milliseconds, error), decodes, cache writes, failures, panics and control
-commands. A panic in the page worker is logged and turns into `couldn't load` on that page instead
-of killing the worker. Every page fetch has a **10 s timeout**, so one dead image cannot stall the
-rest of the chapter — the reader marks it failed and moves on.
-
-| Request | Does |
-| --- | --- |
-| `GET /health` | Is the server up |
-| `GET /state` | Screen, entry, chapter, page count, per-page state, mode, zoom, download progress |
-| `GET /log?n=200` | The last N log events, as JSON |
-| `POST /goto {"screen":"library"}` | `recent`, `library`, `explore`, `downloads`, `settings`, or `entry` with `"entry":1` |
-| `POST /open {"entry":1,"chapter":294}` | Opens a chapter by number (or `"index":3`), optionally `"page":0` |
-| `POST /turn {"delta":1}` | Next chapter in reading order (`-1` previous) |
-| `POST /scroll {"dy":300}` | Scroll the webtoon strip by points |
-| `POST /retry-page {"page":0}` | Forgets a failed page and asks for it again |
-| `POST /clear-chapter` | Clears the open chapter's cache and reads it again; or pass `"entry"` + `"chapter"` |
-| `POST /download-range {"entry":1,"from":294,"to":300}` | Starts a range download |
-
-```pwsh
+```powershell
 curl.exe http://127.0.0.1:8765/state
-curl.exe -X POST http://127.0.0.1:8765/open -d '{"entry":1,"chapter":294}'
-curl.exe http://127.0.0.1:8765/log?n=20
+curl.exe "http://127.0.0.1:8765/log?n=20"
+curl.exe -X POST http://127.0.0.1:8765/search -d '{\"words\":\"frieren\"}'
 ```
 
-Scenes live in `main()`'s `AppSpec`: one per screen, so `recent`, `downloads`, `settings`,
-`explore-grid` and `entry-range` all render headlessly. `source` fakes its page so snapshots don't
-depend on the network, and `entry` uses the cached cover when the live test has downloaded it.
+What can be posted is in `act`, in `src/debug.rs`.
 
-## What's on screen
+## License of the parsers
 
-The card is the unit everything else is built from:
-
-- **Thumbnail** — the manual cover / volume art, a tinted placeholder for now (`cover_mark`).
-- **Title** and a **short description** (two lines, truncated).
-- **Source** — the site's favicon (a letter until it loads), its name, and its host, e.g. `MangaDex
-  · mangadex.org`. Manual entries say `Added by hand` instead. A host the source catalog knows is
-  tinted (MangaDex above); a free-form one stays muted.
-- **Media** — Anime / Manga / Manhwa / Manual, which also picks the cover tint.
-
-The four demo entries: Frieren (Crunchyroll, free-form), *The Survival Story of the Sword King in
-Another World* (DemonicScans, from the catalog), *The Beginning After the End* (MangaDex, from the
-catalog), and BLAME! (manual).
-
-## Sources
-
-The tracker keeps a catalog of the sites it can pull from, generated from the two upstream
-catalogs into `assets/sources.json`:
-
-| Catalog | Upstream | What it gives us |
-| --- | --- | --- |
-| Kotatsu | `KotatsuApp/kotatsu-parsers` | manga/manhwa/manhua/comics/novel sites — name, title, locale, content type, base host |
-| Aniyomi | `aniyomiorg/aniyomi-extensions` (`repo` index) | anime extensions — name, base host |
-
-```sh
-pwsh -File scripts/gen-sources.ps1    # regenerate assets/sources.json
-```
-
-That currently yields **658 sites**, 653 from Kotatsu and 5 from Aniyomi, with a host for 640-odd of
-them. Both upstream repos are archived, so this is a snapshot of their last state:
-
-- Kotatsu's parsers stopped in late 2025.
-- Aniyomi's `repo` branch now lists only its three self-hosted extensions (Google Drive,
-  GoogleDriveIndex, Jellyfin ×3); the streaming extensions were removed upstream. The anime side is
-  therefore thin, and the demo anime card (Crunchyroll) deliberately uses a free-form source instead.
-
-`src/sources.rs` parses the JSON once and exposes `sources::all()`, `sources::len()`,
-`sources::by_domain(host)` and `sources::by_kind()`. Cards resolve their source through
-`Source::catalog(host)`, so a site that appears in the catalog is a site the app already knows how to
-show. NSFW-typed Kotatsu entries are dropped at generation time.
-
-## Scrapers
-
-`src/scrape.rs` holds the per-site rules, all for **DemonicScans** so far:
-
-| Call | Reads |
-| --- | --- |
-| `latest(domain)` | `lastupdates.php` → recent series (`Listing { title, url, chapter, cover }`) |
-| `search(domain, q)` | `search.php?manga=` → hits (`Hit { title, url, cover }`) |
-| `series(domain, url)` | a series page → cover URL + every chapter (`Series { chapters }`) |
-| `chapter_pages(domain, url)` | a chapter page → its page images (`img.imgholder` on the CDN) |
-| `cover_bytes(url)` / `image_bytes(url)` | the cover and the page images, encoded |
-| `rgba_from_bytes(..)` | any of those, decoded to straight-alpha RGBA |
-
-The site's search matches a *substring*, so a whole title finds nothing. `search_best` therefore
-queries the title's most distinctive words (longest first) and picks the hit with the most word
-overlap — that's how the entry's title resolves to
-`/manga/Survival-Story-of-a-Sword-King-in-a-Fantasy-World`.
-
-Everything blocking runs on a worker thread (`State::load`, `State::open_entry`, `State::download`,
-`State::ensure_page`) and lands through `AppHandle::update`; images are handed over as `Pixels`,
-which can be written from that thread and wakes the window itself.
-
-## Local cache
-
-`src/cache.rs` keeps what a read produced, so the second open needs no network:
-
-```
-%LOCALAPPDATA%\otaku-tracker\cache\settings\*.json              appearance, layout, download count
-%LOCALAPPDATA%\otaku-tracker\cache\progress\*.json              where each series was left off
-%LOCALAPPDATA%\otaku-tracker\cache\read\*.json                  the read watermark per series
-%LOCALAPPDATA%\otaku-tracker\cache\series\<hash>.json           parsed series (cover URL, chapters)
-%LOCALAPPDATA%\otaku-tracker\cache\covers\<hash>.img            the cover image, as downloaded
-%LOCALAPPDATA%\otaku-tracker\cache\favicons\<hash>.img          a site's favicon, as downloaded
-%LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\index.json   page files + their pixel sizes
-%LOCALAPPDATA%\otaku-tracker\cache\chapters\<hash>\pages\*.img  the page images, as downloaded
-%LOCALAPPDATA%\otaku-tracker\cache\debug\log.jsonl              --debug events and errors
-```
-
-Series are keyed by site + the entry's title (the JSON carries the real page URL); chapters by their
-page URL. The reader holds only the pages around the current one in memory (a decoded page is ~15 MB)
-and turns failures into a visible error with **Try again** instead of a loading state that never
-ends. A chapter only counts as downloaded when its manifest is complete and every page file is
-there, so an interrupted read or batch resumes instead of believing itself finished. A chapter
-fetched for reading (rather than downloaded) is fresh for seven days; after that its manifest is
-dropped and the next read fetches it again. Explicit downloads never expire. `Refresh` drops the
-series; the reader decodes page files off disk on a worker and streams missing pages from the site
-one at a time.
-
-Some sites serve a whole chapter page as one very tall strip image (20,000+ pixels). A single GPU
-texture that tall exceeds the backend's limit and its upload dies, which used to leave the page on
-`loading…` forever. Every page is now cut into 4096-pixel vertical tiles before upload; the tiles
-stack with no seam and each is under the texture limit.
-
-Adding a site means adding its rules here and its domain to `supported`. The archived Kotatsu parsers
-are Kotlin, so nothing is imported from them — the catalog only tells us which sites exist.
-
-## Layout
-
-```
-src/main.rs   state, screens (collection/entry/explore/source), cards, chapters, tests
-src/debug.rs  opt-in JSONL log and localhost control server
-src/sources.rs catalog loader (all / len / by_domain / by_kind) + tests
-src/scrape.rs per-site scrapers (search / series / covers) + parser tests
-src/cache.rs  local series + cover cache
-assets/sources.json  generated catalog of sites
-scripts/gen-sources.ps1  regenerates the catalog from upstream
-demo/         stills rendered with `--snap`
-vendor/       Rune's patched crates (wgpu-hal, winit, parley_engine, accesskit_windows)
-```
+Kotatsu's parsers are under the GPL 3.0, and the source engine contains them. Whoever passes the built
+app on has to follow that license.

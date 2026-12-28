@@ -1,4 +1,6 @@
 /target
+/dist
 *.png
 !demo/**/*.png
+!assets/*.png
 .cache/

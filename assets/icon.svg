@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6d9bff"/>
+      <stop offset="1" stop-color="#3a5fe0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#back)"/>
+  <!-- A page in three panels, cut at a slant. -->
+  <path fill="#ffffff" d="M62 38H194V98L62 126Z"/>
+  <path fill="#ffffff" d="M62 142L124 129L108 218H62Z"/>
+  <path fill="#ffffff" d="M140 125L194 114V218H124Z"/>
+  <!-- The bookmark that keeps your place. -->
+  <path fill="#ff5147" d="M140 24H180V104L160 87L140 104Z"/>
+</svg>

@@ -1,0 +1,472 @@
+//! What a person does with series: open them, keep them, mark chapters, download chapters, and
+//! hear about new ones.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rune::TextEdit;
+
+use crate::app::{Screen, State};
+use crate::bridge::Trouble;
+use crate::cache::{self, ChapterDiskState, now_ms};
+use crate::download::JobStatus;
+use crate::model::{Chapter, Manga};
+use crate::settings::LibrarySort;
+use crate::store::{Record, Shelf};
+
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// Choosing which chapters of a series to download, by a rule or by their numbers.
+pub struct Picker {
+    pub series: i64,
+    pub numbers: TextEdit,
+}
+
+/// Which chapters a button in the picker stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    NextUnread(usize),
+    Unread,
+    Everything,
+    Numbers,
+}
+
+/// Chapters ticked in the list, to do something with all of them.
+pub struct Selection {
+    pub series: i64,
+    pub chapters: HashSet<i64>,
+    /// The chapter ticked last, where "up to here" starts.
+    pub last: Option<i64>,
+}
+
+impl State {
+    /// Opens a series' page, and reads its chapters if they aren't known or are old.
+    pub fn open_series(&mut self, id: i64) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        self.just_new = record.fresh.iter().copied().collect();
+        if !record.fresh.is_empty() {
+            record.fresh.clear();
+            self.save_record(id);
+        }
+        self.go(Screen::Series(id));
+        let stale = self.record(id).is_some_and(|r| now_ms().saturating_sub(r.fetched) > HOUR_MS);
+        if stale {
+            self.load_series(id);
+        }
+    }
+
+    /// Reads a series from its site again.
+    pub fn load_series(&mut self, id: i64) {
+        let Some(manga) = self.records.get(&id).map(|r| r.manga.seed()) else { return };
+        if !self.loading.insert(id) {
+            return;
+        }
+        self.troubles.remove(&id);
+        self.task(move |b| b.details(&manga), move |s, answer| s.series_loaded(id, answer));
+    }
+
+    pub fn series_loaded(&mut self, id: i64, answer: Result<Manga, Trouble>) {
+        self.loading.remove(&id);
+        let Some(record) = self.records.get_mut(&id) else { return };
+        match answer {
+            Ok(manga) => {
+                let source = manga.source.clone();
+                record.absorb(manga, now_ms());
+                if record.branch.is_none() {
+                    record.branch = record.manga.branch_in(&self.settings.languages);
+                }
+                if self.screen == Screen::Series(id) {
+                    self.just_new.extend(std::mem::take(&mut record.fresh));
+                }
+                self.note_health(&source, None);
+                self.save_record(id);
+            }
+            Err(e) => {
+                let source = record.manga.source.clone();
+                self.note_health(&source, Some(&e));
+                self.troubles.insert(id, e);
+            }
+        }
+    }
+
+    pub fn set_shelf(&mut self, id: i64, shelf: Option<Shelf>) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        let title = record.manga.title.clone();
+        let was = record.in_library;
+        match shelf {
+            Some(shelf) => {
+                record.shelf = shelf;
+                if !was {
+                    record.in_library = true;
+                    record.added = now_ms();
+                }
+            }
+            None => record.in_library = false,
+        }
+        self.menu = None;
+        self.save_record(id);
+        match (was, shelf) {
+            (false, Some(_)) => self.say(format!("Added {title} to your library")),
+            (true, None) => self.say(format!("Removed {title} from your library")),
+            _ => {}
+        }
+    }
+
+    pub fn set_branch(&mut self, id: i64, branch: String) {
+        if let Some(record) = self.records.get_mut(&id) {
+            record.branch = Some(branch);
+            self.selection = None;
+            self.save_record(id);
+        }
+    }
+
+    pub fn mark(&mut self, id: i64, chapters: &[i64], read: bool) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        for chapter in chapters {
+            if read {
+                record.read.insert(*chapter);
+            } else {
+                record.read.remove(chapter);
+                // An unread chapter is not where to go on from.
+                if record.last.as_ref().is_some_and(|p| p.chapter == *chapter) {
+                    record.last = None;
+                }
+            }
+        }
+        self.save_record(id);
+    }
+
+    /// Marks a chapter and every one before it as read.
+    pub fn mark_up_to(&mut self, id: i64, chapter: i64) {
+        let Some(record) = self.records.get(&id) else { return };
+        let chapters: Vec<i64> = record.chapters().iter().map(|c| c.id).collect();
+        let Some(at) = chapters.iter().position(|c| *c == chapter) else { return };
+        self.mark(id, &chapters[..=at], true);
+    }
+
+    /// Forgets when and where a series was read, but not which chapters were.
+    pub fn forget_place(&mut self, id: i64) {
+        if let Some(record) = self.records.get_mut(&id) {
+            record.last = None;
+            if !record.in_library && !record.downloads {
+                record.read.clear();
+            }
+            self.save_record(id);
+        }
+    }
+
+    // --- lists ---------------------------------------------------------------------------------
+
+    /// The library as the library screen shows it.
+    pub fn shelf_view(&self) -> Vec<&Record> {
+        let words = self.library_query.text.trim().to_lowercase();
+        let matches = |r: &&Record| {
+            words.is_empty()
+                || r.manga.title.to_lowercase().contains(&words)
+                || r.manga.alt_titles.iter().any(|t| t.to_lowercase().contains(&words))
+        };
+        let mut list: Vec<&Record> = self
+            .records
+            .values()
+            .filter(|r| r.in_library && self.shelf.is_none_or(|shelf| r.shelf == shelf))
+            .filter(matches)
+            .collect();
+        list.sort_by_cached_key(|r| r.manga.title.to_lowercase());
+        match self.settings.sort {
+            LibrarySort::Title => {}
+            LibrarySort::LastRead => list.sort_by_cached_key(|r| {
+                std::cmp::Reverse(r.last.as_ref().map_or(0, |p| p.at).max(r.added))
+            }),
+            LibrarySort::Unread => list.sort_by_cached_key(|r| std::cmp::Reverse(r.unread())),
+            LibrarySort::Added => list.sort_by_key(|r| std::cmp::Reverse(r.added)),
+        }
+        list
+    }
+
+    /// What was read, latest first.
+    pub fn history(&self) -> Vec<&Record> {
+        let mut list: Vec<&Record> = self.records.values().filter(|r| r.last.is_some()).collect();
+        list.sort_by_key(|r| (std::cmp::Reverse(r.last.as_ref().map_or(0, |p| p.at)), r.manga.id));
+        list
+    }
+
+    /// Series in the library with chapters that came out since they were opened.
+    pub fn with_new(&self) -> Vec<&Record> {
+        let mut list: Vec<&Record> =
+            self.records.values().filter(|r| r.in_library && !r.fresh.is_empty()).collect();
+        list.sort_by_cached_key(|r| {
+            let newest = r.manga.chapters.iter().filter(|c| r.fresh.contains(&c.id)).map(|c| c.date).max();
+            (std::cmp::Reverse(newest), r.manga.title.clone())
+        });
+        list
+    }
+
+    // --- new chapters --------------------------------------------------------------------------
+
+    /// Looks for new chapters if that wasn't done in the last few hours.
+    pub fn check_if_due(&mut self) {
+        let due = now_ms().saturating_sub(self.settings.checked_at) > 6 * HOUR_MS;
+        if self.settings.check_updates && due {
+            self.check_for_new(false);
+        }
+    }
+
+    pub fn check_for_new(&mut self, asked: bool) {
+        if self.checking.is_some() {
+            return;
+        }
+        let series: Vec<Manga> = self
+            .records
+            .values()
+            .filter(|r| r.in_library && !matches!(r.shelf, Shelf::Finished | Shelf::Dropped))
+            .map(|r| r.manga.seed())
+            .collect();
+        if series.is_empty() {
+            if asked {
+                self.say("Add series to your library to hear about new chapters");
+            }
+            return;
+        }
+        let Some(handle) = self.handle.clone() else { return };
+        self.checking = Some((0, series.len()));
+        self.settings.checked_at = now_ms();
+        self.save_settings();
+        let bridge = self.bridge.clone();
+        std::thread::spawn(move || {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while let Some(manga) = series.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let id = manga.id;
+                            let answer = bridge.details(manga);
+                            handle.update(move |s: &mut State, _| {
+                                s.series_loaded(id, answer);
+                                if let Some((done, _)) = &mut s.checking {
+                                    *done += 1;
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            handle.update(move |s: &mut State, _| {
+                s.checking = None;
+                let (series, chapters) =
+                    s.with_new().iter().fold((0, 0), |(n, c), r| (n + 1, c + r.fresh.len()));
+                if chapters > 0 {
+                    s.say(format!("{} in {}", count(chapters, "new chapter"), count(series, "series")));
+                } else if asked {
+                    s.say("No new chapters");
+                }
+            });
+        });
+    }
+
+    // --- downloading ---------------------------------------------------------------------------
+
+    pub fn download(&mut self, id: i64, chapters: Vec<Chapter>, overwrite: bool) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        if chapters.is_empty() {
+            self.say("Nothing to download: those chapters are already here");
+            return;
+        }
+        record.downloads = true;
+        let manga = record.manga.seed();
+        self.save_record(id);
+        let added = self.downloads.enqueue(&manga, &chapters, overwrite);
+        self.queue = self.downloads.snapshot();
+        self.save_queue();
+        self.say(if added > 0 {
+            format!("Downloading {}", count(added, "chapter"))
+        } else {
+            "Those chapters are already here or on their way".to_string()
+        });
+    }
+
+    /// The chapters a choice in the picker means, without those that are downloaded or queued.
+    pub fn picked(&self, id: i64, pick: Pick) -> Vec<Chapter> {
+        let Some(record) = self.records.get(&id) else { return Vec::new() };
+        let chapters = record.chapters();
+        let unread_from = chapters.len() - record.unread();
+        let wanted: Vec<&Chapter> = match pick {
+            Pick::Everything => chapters,
+            Pick::Unread | Pick::NextUnread(_) => chapters[unread_from..].to_vec(),
+            Pick::Numbers => {
+                let text = self.picker.as_ref().map(|p| p.numbers.text.to_string()).unwrap_or_default();
+                let ranges = parse_ranges(&text);
+                let inside = |c: &&Chapter| {
+                    ranges.iter().any(|(a, b)| (*a..=*b).contains(&c.real_number()))
+                };
+                chapters.into_iter().filter(inside).collect()
+            }
+        };
+        let missing = wanted.into_iter().filter(|c| !self.is_here_or_coming(record, c));
+        let limit = if let Pick::NextUnread(n) = pick { n } else { usize::MAX };
+        missing.take(limit).cloned().collect()
+    }
+
+    fn is_here_or_coming(&self, record: &Record, chapter: &Chapter) -> bool {
+        let key = cache::chapter_key(&record.manga.source, chapter);
+        self.cache.states.get(&key) == Some(&ChapterDiskState::Downloaded)
+            || self.queue.by_key.get(&key).is_some_and(|j| {
+                j.is_active() || matches!(j, JobStatus::Queued | JobStatus::Paused { .. })
+            })
+    }
+
+    pub fn delete_downloads(&mut self, keys: Vec<String>) {
+        let n = keys.len();
+        let held: Vec<u64> = self
+            .queue
+            .jobs
+            .iter()
+            .filter(|j| keys.contains(&j.wanted.key))
+            .map(|j| j.id)
+            .collect();
+        for id in held {
+            self.order(crate::download::Order::Cancel(id));
+        }
+        if self.handle.is_none() {
+            keys.iter().for_each(|k| cache::forget_chapter(k));
+            self.rescan_cache();
+            return;
+        }
+        self.task(
+            move |_| keys.iter().for_each(|k| cache::forget_chapter(k)),
+            move |s, ()| {
+                s.rescan_cache();
+                s.say(format!("Deleted {}", count(n, "download")));
+            },
+        );
+    }
+
+    // --- ticking chapters ----------------------------------------------------------------------
+
+    pub fn tick(&mut self, series: i64, chapter: i64, span: bool) {
+        let order: Vec<i64> =
+            self.records.get(&series).map(|r| r.chapters().iter().map(|c| c.id).collect()).unwrap_or_default();
+        let ticked = self.selection.get_or_insert_with(|| Selection {
+            series,
+            chapters: HashSet::new(),
+            last: None,
+        });
+        let from = ticked.last.and_then(|last| order.iter().position(|c| *c == last));
+        let to = order.iter().position(|c| *c == chapter);
+        if let (true, Some(from), Some(to)) = (span, from, to) {
+            ticked.chapters.extend(&order[from.min(to)..=from.max(to)]);
+        } else if !ticked.chapters.insert(chapter) {
+            ticked.chapters.remove(&chapter);
+        }
+        ticked.last = Some(chapter);
+    }
+
+    /// The ticked chapters, in reading order.
+    pub fn ticked(&self) -> Vec<Chapter> {
+        let Some(selection) = &self.selection else { return Vec::new() };
+        let Some(record) = self.records.get(&selection.series) else { return Vec::new() };
+        record.chapters().into_iter().filter(|c| selection.chapters.contains(&c.id)).cloned().collect()
+    }
+}
+
+/// `1 chapter`, `3 chapters`, `2 series`.
+pub fn count(n: usize, what: &str) -> String {
+    let plural = if n == 1 || what.ends_with('s') { "" } else { "s" };
+    format!("{n} {what}{plural}")
+}
+
+/// The numbers in `1-20, 25, 30-`, as ranges.
+pub fn parse_ranges(text: &str) -> Vec<(f64, f64)> {
+    let number = |s: &str| s.trim().parse::<f64>().ok();
+    text.replace(['\u{2013}', '\u{2014}'], "-")
+        .split([',', ';'])
+        .filter_map(|part| {
+            let part = part.trim();
+            if let Some((a, b)) = part.split_once('-') {
+                let from = if a.trim().is_empty() { Some(f64::NEG_INFINITY) } else { number(a) }?;
+                let to = if b.trim().is_empty() { Some(f64::INFINITY) } else { number(b) }?;
+                return (part != "-").then_some((from.min(to), from.max(to)));
+            }
+            number(part).map(|n| (n, n))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shelf() -> State {
+        let mut s = State::empty();
+        for (id, title) in [(1, "Beta"), (2, "Alpha")] {
+            let chapters = (1..=5)
+                .map(|n| Chapter {
+                    id: id * 100 + n,
+                    number: n as f64,
+                    url: format!("/{id}/{n}"),
+                    ..Default::default()
+                })
+                .collect();
+            let manga =
+                Manga { id, title: title.into(), source: "X".into(), chapters, ..Default::default() };
+            s.remember(manga);
+            s.set_shelf(id, Some(Shelf::Reading));
+        }
+        s
+    }
+
+    #[test]
+    fn numbers_are_typed_as_people_write_them() {
+        assert_eq!(parse_ranges("1-3, 7"), [(1.0, 3.0), (7.0, 7.0)]);
+        assert_eq!(parse_ranges("30 -"), [(30.0, f64::INFINITY)]);
+        assert_eq!(parse_ranges("9-2"), [(2.0, 9.0)]);
+        assert!(parse_ranges("abc, -, ").is_empty());
+    }
+
+    #[test]
+    fn the_picker_leaves_out_what_is_read_or_queued() {
+        let _dir = crate::testing::data_dir();
+        let mut s = shelf();
+        s.mark_up_to(1, 102);
+        let ids = |chapters: Vec<Chapter>| chapters.iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(s.picked(1, Pick::NextUnread(2))), [103, 104]);
+        let next = s.picked(1, Pick::NextUnread(2));
+        s.download(1, next, false);
+        assert_eq!(ids(s.picked(1, Pick::Unread)), [105]);
+        assert_eq!(ids(s.picked(1, Pick::Everything)), [101, 102, 105]);
+        s.picker = Some(Picker { series: 1, numbers: TextEdit::new("1-2") });
+        assert_eq!(ids(s.picked(1, Pick::Numbers)), [101, 102]);
+    }
+
+    #[test]
+    fn the_library_filters_and_sorts() {
+        let mut s = shelf();
+        s.settings.sort = LibrarySort::Title;
+        let titles = |s: &State| s.shelf_view().iter().map(|r| r.manga.title.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&s), ["Alpha", "Beta"]);
+        s.mark_up_to(2, 204);
+        s.settings.sort = LibrarySort::Unread;
+        assert_eq!(titles(&s), ["Beta", "Alpha"]);
+        s.library_query = TextEdit::new("alp");
+        assert_eq!(titles(&s), ["Alpha"]);
+        s.library_query = TextEdit::new("");
+        s.shelf = Some(Shelf::Finished);
+        assert!(titles(&s).is_empty());
+    }
+
+    #[test]
+    fn ticking_with_a_span_takes_everything_between() {
+        let mut s = shelf();
+        s.tick(1, 102, false);
+        s.tick(1, 104, true);
+        assert_eq!(s.ticked().iter().map(|c| c.id).collect::<Vec<_>>(), [102, 103, 104]);
+        s.tick(1, 103, false);
+        assert_eq!(s.ticked().len(), 2);
+    }
+
+    #[test]
+    fn counts_read_as_english() {
+        assert_eq!(count(1, "chapter"), "1 chapter");
+        assert_eq!(count(2, "chapter"), "2 chapters");
+        assert_eq!(count(2, "series"), "2 series");
+    }
+}

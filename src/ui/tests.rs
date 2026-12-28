@@ -1,0 +1,229 @@
+//! The screens, worked with a mouse and a keyboard on made-up libraries.
+
+use rune::{Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
+
+use crate::app::{Screen, State};
+use crate::scenes;
+use crate::store::ReadMode;
+use crate::ui;
+
+const SIZE: (f32, f32) = (1240.0, 820.0);
+
+fn open(scene: &str) -> Runtime<State> {
+    let mut state = State::empty();
+    let (_, fill) = scenes::ALL.iter().find(|(name, _)| *name == scene).expect("there is such a scene");
+    fill(&mut state);
+    let mut rt = Runtime::new(state, ui::shell::view, SIZE, Env { system_dark: true, scale: 1.0 });
+    rt.on_key = Some(ui::shell::on_key);
+    settle(&mut rt);
+    rt
+}
+
+/// Runs frames until what moves has come to rest.
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn click(rt: &mut Runtime<State>, x: f32, y: f32) {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+fn press(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
+    click(rt, x, y);
+}
+
+fn wheel(rt: &mut Runtime<State>, dy: f32) {
+    rt.pointer_move(620.0, 400.0);
+    rt.wheel_event(WheelEvent::new(0.0, dy).at(620.0, 400.0));
+    settle(rt);
+}
+
+/// What the app's key handler does with a key.
+fn key(rt: &mut Runtime<State>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    settle(rt);
+}
+
+fn page(rt: &Runtime<State>) -> usize {
+    rt.state.reading.as_ref().expect("a chapter is open").page.get()
+}
+
+fn offset(rt: &Runtime<State>) -> f32 {
+    let reading = rt.state.reading.as_ref().expect("a chapter is open");
+    reading.strip_offset(rt.state.strip_width.get())
+}
+
+#[test]
+fn every_scene_draws() {
+    for (scene, _) in scenes::ALL {
+        let rt = open(scene);
+        let place = if rt.state.screen == Screen::Reader { "reader" } else { "main" };
+        assert!(rt.find(place).is_some(), "{scene} has its {place}");
+    }
+}
+
+#[test]
+fn the_tabs_lead_everywhere_and_back_leads_home() {
+    let mut rt = open("home");
+    for (tab, screen) in [
+        ("tab-library", Screen::Library),
+        ("tab-browse", Screen::Browse),
+        ("tab-anime", Screen::Anime),
+        ("tab-history", Screen::History),
+        ("tab-downloads", Screen::Downloads),
+        ("tab-music", Screen::Music),
+        ("tab-settings", Screen::Settings),
+        ("tab-library", Screen::Library),
+    ] {
+        press(&mut rt, tab);
+        assert_eq!(rt.state.screen, screen);
+    }
+    press(&mut rt, "library-1");
+    assert_eq!(rt.state.screen, Screen::Series(1));
+    press(&mut rt, "alternatives");
+    assert_eq!(rt.state.screen, Screen::Alternatives(1));
+    press(&mut rt, "back");
+    press(&mut rt, "back");
+    assert_eq!(rt.state.screen, Screen::Library);
+}
+
+#[test]
+fn a_wheel_moves_the_strip_and_a_press_brings_the_bars() {
+    let mut rt = open("reader");
+    let before = offset(&rt);
+    for _ in 0..3 {
+        wheel(&mut rt, -100.0);
+    }
+    assert!((offset(&rt) - before - 300.0).abs() < 1.0, "moved by {}", offset(&rt) - before);
+    assert!(!rt.state.reader_bars, "the bars get out of the way");
+    click(&mut rt, 620.0, 400.0);
+    assert!(rt.state.reader_bars);
+    assert!(rt.find("reader-back").is_some());
+}
+
+#[test]
+fn the_end_of_a_strip_leads_to_the_next_chapter() {
+    let mut rt = open("reader");
+    key(&mut rt, Key::End);
+    wheel(&mut rt, -10.0);
+    settle(&mut rt);
+    assert!(rt.state.reading.as_ref().unwrap().at_end.get());
+    let last = rt.state.record(1).unwrap().last.clone().unwrap();
+    assert!(last.done && last.number == 15.0);
+    press(&mut rt, "end-next");
+    assert_eq!(rt.state.reading.as_ref().unwrap().chapter.number, 16.0);
+}
+
+#[test]
+fn pages_turn_the_way_the_book_is_read() {
+    let mut rt = open("reader-manga");
+    assert_eq!(page(&rt), 2);
+    click(&mut rt, 100.0, 400.0);
+    assert_eq!(page(&rt), 3, "right to left, the left side goes on");
+    click(&mut rt, 1140.0, 400.0);
+    assert_eq!(page(&rt), 2);
+    key(&mut rt, Key::Left);
+    assert_eq!(page(&rt), 3);
+    rt.update(|s, _| s.set_mode(ReadMode::Comic));
+    settle(&mut rt);
+    click(&mut rt, 1140.0, 400.0);
+    assert_eq!(page(&rt), 4, "left to right, the right side does");
+    click(&mut rt, 620.0, 400.0);
+    assert!(rt.state.reader_bars && page(&rt) == 4, "the middle is for the bars");
+}
+
+#[test]
+fn chapters_are_ticked_and_marked() {
+    let mut rt = open("series");
+    let unread = rt.state.record(2).unwrap().unread();
+    press(&mut rt, "select");
+    press(&mut rt, "chapter-20047");
+    press(&mut rt, "chapter-20046");
+    assert_eq!(rt.state.selection.as_ref().unwrap().chapters.len(), 2);
+    key(&mut rt, Key::Escape);
+    assert!(rt.state.selection.is_none(), "Escape stops selecting before it goes back");
+    assert_eq!(rt.state.screen, Screen::Series(2));
+    press(&mut rt, "select");
+    press(&mut rt, "chapter-20045");
+    press(&mut rt, "mark-read");
+    let r = rt.state.record(2).unwrap();
+    assert!(r.is_read(20_045) && r.unread() < unread);
+}
+
+#[test]
+fn downloads_are_picked_by_number() {
+    let mut rt = open("picker");
+    press(&mut rt, "picker-go");
+    assert!(rt.state.picker.is_none());
+    // 20 to 25 and 30 to 47, without the two that are here already.
+    assert_eq!(rt.state.downloads.snapshot().jobs.len(), 22);
+}
+
+#[test]
+fn deleting_asks_first() {
+    let mut rt = open("downloads");
+    press(&mut rt, "delete-all");
+    assert!(rt.state.confirm.is_some());
+    press(&mut rt, "confirm-no");
+    assert!(rt.state.confirm.is_none());
+    assert!(!rt.state.cache.downloaded.is_empty());
+}
+
+#[test]
+fn the_settings_scroll_to_their_end() {
+    let mut rt = open("settings");
+    for _ in 0..40 {
+        wheel(&mut rt, -200.0);
+    }
+    let (_, y) = rt.find("plugin-install").expect("the last setting is there");
+    assert!(y > 0.0 && y < SIZE.1, "at {y}");
+}
+
+#[test]
+fn a_source_can_be_sorted() {
+    let mut rt = open("source");
+    press(&mut rt, "feed-order-trigger");
+    assert_eq!(rt.state.menu, Some("feed-order"));
+    press(&mut rt, "option1");
+    assert_eq!(rt.state.menu, None);
+    assert_eq!(rt.state.feed.as_ref().unwrap().query.order, "UPDATED");
+}
+
+#[test]
+fn a_playlist_is_named_shaped_and_played() {
+    let mut rt = open("music");
+    let list = |rt: &Runtime<State>| rt.state.music.playlist(rt.state.music.open.unwrap()).unwrap().clone();
+    press(&mut rt, "tone-Warm");
+    assert_eq!((list(&rt).sound.bass, list(&rt).sound.treble), (3.0, -3.0));
+    press(&mut rt, "sound-bass");
+    assert_eq!(list(&rt).sound.bass, 0.0, "the middle of the slider is no change");
+    press(&mut rt, "kind-Comics");
+    assert!(list(&rt).kinds.contains(&crate::music::Kind::Comics));
+    let was = rt.state.music.playing;
+    press(&mut rt, "song-play");
+    assert_ne!(rt.state.music.playing, was);
+    press(&mut rt, "playlist-new");
+    assert_eq!(rt.state.music.name.text, "Playlist 1");
+    press(&mut rt, "playlist-delete");
+    press(&mut rt, "confirm-yes");
+    assert_eq!(rt.state.music.saved.playlists.len(), 2);
+}
+
+#[test]
+fn music_is_chosen_in_the_reader() {
+    let mut rt = open("reader-music");
+    let series = rt.state.reading.as_ref().unwrap().series;
+    press(&mut rt, "music-2");
+    assert_eq!(rt.state.record(series).unwrap().music, Some(2));
+    assert_eq!(rt.state.music.now.as_ref().unwrap().playlist, 2);
+    key(&mut rt, Key::Text("m".into()));
+    assert!(!rt.state.music.playing);
+    press(&mut rt, "reader-music");
+    assert!(!rt.state.music.panel);
+}
