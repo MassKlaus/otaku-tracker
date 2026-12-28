@@ -224,7 +224,7 @@ fn playlists(s: &mut State) {
         ("Slow Rain, Warm Kitchen", "June Okabe", 187.0),
         ("The Long Stairs", "Northern Pier", 301.0),
         ("Paper Boats", "Marlow and the Tide", 244.0),
-        ("Night Bus", "June Okabe", 176.0),
+        ("Night Bus", "", 176.0),
         ("Third Floor, No Lift", "Quiet Machines", 263.0),
         ("Harbour Lights", "Northern Pier", 229.0),
         ("A Field Before Snow", "Ines Valdr", 338.0),

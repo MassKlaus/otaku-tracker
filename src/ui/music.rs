@@ -476,7 +476,14 @@ fn song(s: &State, k: &Kit, list: u64, song: &str) -> El {
     let trouble = info.map_or("", |i| i.trouble.as_str());
     let (play, gone) = (song.to_string(), song.to_string());
     let ink = if on { k.c.icon_accent } else { k.c.text_base };
-    let about = if trouble.is_empty() { quiet(k, artist) } else { words(trouble, 12.5, 400.0, k.c.warning.fg) };
+    let title_line = words(title.clone(), 13.5, if on { 620.0 } else { 520.0 }, ink).truncate();
+    let mut names = col().grow(1.0).min_w(0.0).gap(1.0).child(title_line);
+    // An empty second line would push the title above the play button.
+    if !trouble.is_empty() {
+        names = names.child(words(trouble, 12.5, 400.0, k.c.warning.fg).truncate());
+    } else if !artist.is_empty() {
+        names = names.child(quiet(k, artist).truncate());
+    }
     row()
         .w_full()
         .h(48.0)
@@ -494,14 +501,7 @@ fn song(s: &State, k: &Kit, list: u64, song: &str) -> El {
         } else {
             k.c.icon_muted
         }))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(words(title, 13.5, if on { 620.0 } else { 520.0 }, ink).truncate())
-                .child(about.truncate()),
-        )
+        .child(names)
         .child(quiet(k, info.filter(|i| i.seconds > 0.0).map_or(String::new(), |i| clock(i.seconds))))
         .child(
             icon_button(&icons::CLOSE, "Take it off the playlist")
