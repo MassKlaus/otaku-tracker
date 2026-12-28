@@ -38,6 +38,12 @@ pub const ALL: &[Scene] = &[
     ("downloads", downloads),
     ("confirm", confirm),
     ("music", music),
+    ("music-series", music_series),
+    ("floating", floating),
+    ("floating-reader", |s| {
+        reading(s, ReadMode::Webtoon);
+        playlists(s);
+    }),
     ("music-empty", |s| at(s, Screen::Music)),
     ("reader-music", reader_music),
     ("settings", |s| at(s, Screen::Settings)),
@@ -226,6 +232,18 @@ fn playlists(s: &mut State) {
 
 fn music(s: &mut State) {
     at(s, Screen::Music);
+    playlists(s);
+}
+
+/// Picking the series of a playlist.
+fn music_series(s: &mut State) {
+    music(s);
+    s.choose_music(2, Some(1));
+    s.music.picking = true;
+}
+
+fn floating(s: &mut State) {
+    at(s, Screen::Home);
     playlists(s);
 }
 

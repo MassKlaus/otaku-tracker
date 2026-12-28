@@ -107,7 +107,8 @@ fn about_panel(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) -> El {
     });
     let choices = super::music::choices(s, id);
     if !choices.is_empty() {
-        let labels: Vec<&str> = choices.iter().map(|(label, _)| label.as_str()).collect();
+        const NEW: &str = "New playlist for this series";
+        let labels: Vec<&str> = choices.iter().map(|(label, _)| label.as_str()).chain([NEW]).collect();
         let picked = choices.iter().find(|(_, choice)| *choice == r.music).unwrap_or(&choices[0]);
         let music = Select::new("series-music", &labels)
             .label("Music")
@@ -120,7 +121,9 @@ fn about_panel(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) -> El {
         panel = panel.child(
             music
                 .on_choose(move |s: &mut State, label: &str, _: &mut Tx| {
-                    if let Some((_, choice)) = of.iter().find(|(l, _)| l == label) {
+                    if label == NEW {
+                        s.playlist_for_series(id);
+                    } else if let Some((_, choice)) = of.iter().find(|(l, _)| l == label) {
                         s.choose_music(id, *choice);
                     }
                 })

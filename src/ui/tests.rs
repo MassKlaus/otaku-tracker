@@ -227,3 +227,32 @@ fn music_is_chosen_in_the_reader() {
     press(&mut rt, "reader-music");
     assert!(!rt.state.music.panel);
 }
+
+#[test]
+fn a_playlist_gets_its_series() {
+    let mut rt = open("music");
+    press(&mut rt, "series-add");
+    assert!(rt.state.music.picking);
+    let series = rt.state.series_to_pick()[0].manga.id;
+    press(&mut rt, &format!("pick-{series}"));
+    assert_eq!(rt.state.record(series).unwrap().music, Some(1));
+    press(&mut rt, "series-done");
+    press(&mut rt, &format!("series-off-{series}"));
+    assert_eq!(rt.state.record(series).unwrap().music, None);
+}
+
+#[test]
+fn music_is_controlled_from_any_screen() {
+    let mut rt = open("floating");
+    press(&mut rt, "song-play");
+    assert!(!rt.state.music.playing);
+    press(&mut rt, "floating-fold");
+    assert!(rt.state.music.saved.folded);
+    press(&mut rt, "floating-music");
+    assert!(!rt.state.music.saved.folded);
+    press(&mut rt, "floating-open");
+    assert_eq!(rt.state.screen, Screen::Music);
+    let mut rt = open("floating-reader");
+    press(&mut rt, "floating-open");
+    assert!(rt.state.music.panel && rt.state.reader_bars);
+}

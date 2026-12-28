@@ -32,8 +32,8 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
   and which have gaps, and switches to one with your place and read chapters kept. It also shows
   similar series and the anime made from it.
 - **Music while you read.** Playlists of the songs on your computer, for manga, manhwa, manhua,
-  comics, or a single series. They start with a chapter, stop when it is closed, and go on where they
-  were. Each has its own volume, bass, middle and treble, and blend between songs. Songs are measured
+  comics, or only the series you pick. They start with a chapter, stop when it is closed, and go on
+  where they were. Small floating controls stay on every screen, and fold into a button. Each has its own volume, bass, middle and treble, and blend between songs. Songs are measured
   once and made equally loud without squashing them. MP3, FLAC, M4A, OGG, Opus and WAV are read.
 - **Anime.** Search, episodes seen, where to watch, and the manga behind it, from AniList. Anime
   isn't played in the app: its links open in your browser.

@@ -78,6 +78,8 @@ pub struct Saved {
     pub with_reading: bool,
     /// Doesn't stop when a chapter is closed.
     pub keeps_on: bool,
+    /// The floating controls are only a small button.
+    pub folded: bool,
 }
 
 impl Default for Saved {
@@ -88,6 +90,7 @@ impl Default for Saved {
             volume: 0.7,
             with_reading: true,
             keeps_on: false,
+            folded: false,
         }
     }
 }
@@ -116,6 +119,9 @@ pub struct Music {
     pub name: TextEdit,
     /// The small music panel in the reader.
     pub panel: bool,
+    /// The list of series to pick for the open playlist is up, and what is looked for in it.
+    pub picking: bool,
+    pub find: TextEdit,
     /// Files are being dragged over the songs.
     pub dropping: bool,
     scanning: HashSet<String>,
@@ -135,6 +141,8 @@ impl Music {
             name: TextEdit::new(open.map_or("", |p| p.name.as_str())),
             open: open.map(|p| p.id),
             panel: false,
+            picking: false,
+            find: TextEdit::new(""),
             dropping: false,
             scanning: HashSet::new(),
             saved,
@@ -243,8 +251,15 @@ impl State {
     /// What a series is read to: its own choice, or what its kind has. `SILENCE` is a choice too.
     fn music_of(&self, series: i64) -> Option<u64> {
         let record = self.record(series)?;
-        let own = record.music.filter(|id| *id == SILENCE || self.music.playlist(*id).is_some());
-        own.or_else(|| self.playlist_for(self.kind_of(record)).map(|p| p.id))
+        let counts = |id: &u64| *id == SILENCE || self.music.playlist(*id).is_some_and(|p| !p.songs.is_empty());
+        let own = record.music.filter(counts);
+        // The same series from another source is still the same series.
+        let same = || {
+            let title = record.manga.title.to_lowercase();
+            let mut others = self.records.values().filter(|r| r.manga.title.to_lowercase() == title);
+            others.find_map(|r| r.music.filter(counts))
+        };
+        own.or_else(same).or_else(|| self.playlist_for(self.kind_of(record)).map(|p| p.id))
     }
 
     pub fn choose_music(&mut self, series: i64, choice: Option<u64>) {
@@ -256,6 +271,41 @@ impl State {
             self.music.held = false;
             self.play_for_reading();
         }
+    }
+
+    /// The series that picked a playlist, by title.
+    pub fn series_of(&self, playlist: u64) -> Vec<&Record> {
+        let mut all: Vec<&Record> = self.records.values().filter(|r| r.music == Some(playlist)).collect();
+        all.sort_by_key(|r| r.manga.title.to_lowercase());
+        all
+    }
+
+    /// The series a playlist can be picked for: those with something kept, the last read first.
+    pub fn series_to_pick(&self) -> Vec<&Record> {
+        let find = self.music.find.text.trim().to_lowercase();
+        let named = |r: &Record| {
+            let mut names = std::iter::once(&r.manga.title).chain(&r.manga.alt_titles);
+            names.any(|name| name.to_lowercase().contains(&find))
+        };
+        let mut all: Vec<&Record> = self.records.values().filter(|r| r.is_kept() && named(r)).collect();
+        all.sort_by_key(|r| (std::cmp::Reverse(r.last.as_ref().map(|l| l.at)), r.manga.title.to_lowercase()));
+        all
+    }
+
+    /// Makes a playlist for one series and opens it, to put songs in.
+    pub fn playlist_for_series(&mut self, series: i64) {
+        let Some(title) = self.record(series).map(|r| r.manga.title.clone()) else { return };
+        if self.reading.is_some() {
+            self.close_reader();
+        }
+        let id = self.new_playlist();
+        self.change_playlist(id, |p| {
+            p.name = title;
+            p.kinds.clear();
+        });
+        self.show_playlist(id);
+        self.choose_music(series, Some(id));
+        self.go(Screen::Music);
     }
 
     /// Starts what the open series is read to. What plays already isn't disturbed.
@@ -474,6 +524,7 @@ impl State {
     pub fn show_playlist(&mut self, id: u64) {
         self.settle_name();
         self.music.open = Some(id);
+        self.music.picking = false;
         let name = self.music.playlist(id).map_or(String::new(), |p| p.name.clone());
         self.music.name = TextEdit::new(&name);
     }
@@ -533,6 +584,11 @@ impl State {
             self.music.next = None;
         }
         self.music.saved.playlists.retain(|p| p.id != id);
+        // Its number may be given out again.
+        let had: Vec<i64> = self.records.iter().filter(|(_, r)| r.music == Some(id)).map(|(id, _)| *id).collect();
+        for series in had {
+            self.choose_music(series, None);
+        }
         self.music.open = None;
         if let Some(first) = self.music.saved.playlists.first().map(|p| p.id) {
             self.show_playlist(first);
@@ -715,6 +771,32 @@ mod tests {
             s.music_event(Event::Failed(cue, "gone".into()));
         }
         assert_eq!(on(&s), None, "when none can be played it gives up");
+    }
+
+    #[test]
+    fn a_playlist_is_made_for_one_series() {
+        let mut s = state();
+        read(&mut s, 1);
+        s.playlist_for_series(1);
+        let id = s.music.open.unwrap();
+        assert!(s.reading.is_none() && s.music.playlist(id).unwrap().kinds.is_empty());
+        assert_eq!(s.music_of(1), Some(1), "without songs it doesn't count yet");
+        s.change_playlist(id, |p| p.songs.push("own".into()));
+        read(&mut s, 1);
+        assert_eq!(on(&s), Some((id, "own")));
+        assert_eq!(s.series_of(id).len(), 1);
+        s.close_reader();
+        s.delete_playlist(id);
+        assert_eq!(s.records[&1].music, None, "a later playlist with its number isn't mistaken for it");
+    }
+
+    #[test]
+    fn a_series_keeps_its_music_on_another_source() {
+        let mut s = state();
+        s.records.get_mut(&1).unwrap().manga.title = "Overgeared".into();
+        s.records.get_mut(&2).unwrap().manga.title = "OVERGEARED".into();
+        s.choose_music(1, Some(3));
+        assert_eq!((s.music_of(1), s.music_of(2)), (Some(3), Some(3)));
     }
 
     #[test]

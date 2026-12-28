@@ -27,7 +27,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // Pages are read in the dark, whatever the rest of the app looks like.
     let k = &ui::kit(dark || s.screen == Screen::Reader);
-    let mut layer = Vec::new();
+    let mut layer: Vec<El> = ui::music::floating(s, k).into_iter().collect();
     let body = if s.screen == Screen::Reader {
         ui::reader::view(s, cx, k)
     } else {
@@ -41,7 +41,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             Screen::Title(id) => ui::anime::title(s, cx, k, *id, &mut layer),
             Screen::History => ui::history::view(s, k),
             Screen::Downloads => ui::downloads::view(s, k),
-            Screen::Music => ui::music::view(s, k),
+            Screen::Music => ui::music::view(s, k, &mut layer),
             Screen::Settings => ui::settings::view(s, k),
             Screen::Series(id) => ui::series::view(s, k, *id, &mut layer),
             Screen::Alternatives(id) => ui::browse::alternatives(s, cx, k, *id),

@@ -4,15 +4,18 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rune::{Drag, El, FileDialogOptions, FileDialogResult, GrowthSpec, Tx, col, el, row};
-use rune_kit::{IconButton, IconButtonVariant, Kit, SegmentedControl, Switch, TextInput};
+use rune_kit::{Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Switch, TextInput};
 
 use super::{EDGE, button, chip, empty, facts, header, icon_button, icons, primary, quiet, scroll, section, words};
-use crate::app::State;
+use crate::app::{Screen, State};
 use crate::audio::{EXTENSIONS, Sound};
 use crate::library::count;
 use crate::music::{Kind, Playlist, SILENCE, TONES};
 
-pub fn view(s: &State, k: &Kit) -> El {
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    if s.music.picking {
+        series_picker(s, k, layer);
+    }
     let new = button("New playlist", &icons::PLUS)
         .on_press(|s: &mut State| {
             s.new_playlist();
@@ -181,14 +184,37 @@ fn settings(s: &State, k: &Kit, list: &Playlist) -> El {
         chip(k, format!("kind-{}", kind.label()), kind.label().to_string(), list.kinds.contains(kind))
             .on_press(move |s: &mut State| s.toggle_kind(id, *kind))
     });
-    let mut own: Vec<&str> =
-        s.records.values().filter(|r| r.music == Some(id)).map(|r| r.manga.title.as_str()).collect();
-    own.sort_unstable();
-    let also = if own.is_empty() {
-        "A single series can pick its own on its page, or in the reader.".to_string()
-    } else {
-        format!("And for {}", own.join(", "))
-    };
+    let own = s.series_of(id).into_iter().map(|r| {
+        let series = r.manga.id;
+        let title = r.manga.title.clone();
+        row()
+            .key(format!("series-off-{series}"))
+            .role("button")
+            .label(format!("Take off {title}"))
+            .help("Take it off")
+            .focusable(true)
+            .max_w(300.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .radius(14.0)
+            .items_center()
+            .fill(k.c.text_base)
+            .on_press(move |s: &mut State| s.choose_music(series, None))
+            .child(words(title, 12.5, 520.0, k.c.bg_base).truncate().shrink().min_w(0.0))
+            .child(rune::icon(&icons::CLOSE, 11.0).color(k.c.bg_base))
+    });
+    let mut own: Vec<El> = own.collect();
+    own.push(
+        button("Add series", &icons::PLUS)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.music.picking = true;
+                s.music.find = rune::TextEdit::new("");
+                tx.focus("series-find", true);
+            })
+            .build(k)
+            .key("series-add"),
+    );
     let sound = list.sound;
     let tones = TONES.iter().map(|(name, [bass, middle, treble])| {
         let on = (sound.bass, sound.middle, sound.treble) == (*bass, *middle, *treble);
@@ -218,8 +244,9 @@ fn settings(s: &State, k: &Kit, list: &Playlist) -> El {
         .child(
             card()
                 .child(section(k, "Plays for"))
-                .child(raised(k, kinds.collect()))
-                .child(quiet(k, also).wrap()),
+                .child(chips(own))
+                .child(quiet(k, "And every other series that is"))
+                .child(raised(k, kinds.collect())),
         )
         .child(
             card()
@@ -477,6 +504,166 @@ fn player(s: &State, k: &Kit) -> El {
         .child(volume(s, k).w(130.0))
 }
 
+/// The list to pick the open playlist's series from.
+fn series_picker(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(list) = s.music.open.and_then(|id| s.music.playlist(id)) else { return };
+    let id = list.id;
+    let done = |s: &mut State| s.music.picking = false;
+    let found: Vec<i64> = s.series_to_pick().iter().map(|r| r.manga.id).collect();
+    let search = super::field(
+        k,
+        "series-find",
+        &s.music.find,
+        "Find a series",
+        &icons::SEARCH,
+        |s| &mut s.music.find,
+        |_, _| {},
+    );
+    let rows = if found.is_empty() {
+        let body = "Series you read or have in your library are listed here.";
+        col().w_full().h(380.0).child(empty(k, &icons::LIBRARY, "No series found", body, None))
+    } else {
+        let all = Rc::new(found);
+        let (keys, kit) = (Rc::clone(&all), k.clone());
+        let rows = col().key("series-rows").w_full().pr(8.0).growth(GrowthSpec::default()).virtual_rows(
+            all.len(),
+            58.0,
+            move |_: &State, i| format!("pick-{}", keys[i]).into(),
+            move |s: &State, i| pick_row(s, &kit, id, all[i]),
+        );
+        col().w_full().h(380.0).child(scroll(k, "series-list", rows))
+    };
+    let ready = primary("Done").on_press(done).build(k).key("series-done");
+    Dialog::new("series-picker", format!("Series for {}", list.name))
+        .open(true)
+        .fit()
+        .description("The playlist starts when you read one of them.")
+        .on_close(done)
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .gap(12.0)
+                .child(search)
+                .child(rows)
+                .child(row().w_full().justify_end().child(ready)),
+        )
+        .build(k, layer);
+}
+
+fn pick_row(s: &State, k: &Kit, list: u64, series: i64) -> El {
+    let Some(r) = s.record(series) else { return el() };
+    let on = r.music == Some(list);
+    let other = r.music.filter(|_| !on).and_then(|id| s.music.playlist(id));
+    let source = s.source(&r.manga.source).map_or("", |s| s.title.as_str());
+    let about = facts([source, &other.map_or(String::new(), |p| format!("now read to {}", p.name))]);
+    let mut whole = row()
+        .w_full()
+        .h(58.0)
+        .px(10.0)
+        .gap(12.0)
+        .radius(9.0)
+        .items_center()
+        .hover(k.c.hover)
+        .role("checkbox")
+        .label(r.manga.title.clone())
+        .checked(on)
+        .focusable(true)
+        .on_press(move |s: &mut State| s.choose_music(series, if on { None } else { Some(list) }))
+        .child(super::cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, 32.0, 46.0))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(words(r.manga.title.clone(), 13.5, 540.0, k.c.text_base).truncate())
+                .child(quiet(k, about).truncate()),
+        );
+    if on {
+        whole = whole.child(rune::icon(&icons::CHECK, 16.0).color(k.c.icon_accent));
+    }
+    whole
+}
+
+/// The controls that float over every screen while there is a song, or the button they fold into.
+pub fn floating(s: &State, k: &Kit) -> Option<El> {
+    let now = s.music.now.as_ref()?;
+    let reading = s.screen == Screen::Reader;
+    if s.screen == Screen::Music || (reading && s.reader_bars && s.music.panel) {
+        return None;
+    }
+    let ink = if s.music.playing { k.c.icon_accent } else { k.c.icon_muted };
+    let place = row()
+        .key("floating-music")
+        .pin(None, None, Some(18.0), Some(if reading && s.reader_bars { 76.0 } else { 18.0 }))
+        .items_center()
+        .fill(k.c.surface_base)
+        .border(1.0, k.c.border_muted)
+        .shadow(6.0, 24.0, rune::Color::BLACK.alpha(0.35))
+        .hit();
+    let fold = |s: &mut State| {
+        s.music.saved.folded = !s.music.saved.folded;
+        s.save_music();
+    };
+    let (title, artist) = s.music.title(&now.song);
+    if s.music.saved.folded {
+        return Some(
+            place
+                .size(44.0, 44.0)
+                .radius(22.0)
+                .center()
+                .role("button")
+                .label("Show the music controls")
+                .help(title)
+                .focusable(true)
+                .on_press(fold)
+                .child(rune::icon(&icons::MUSIC, 18.0).color(ink)),
+        );
+    }
+    let list = s.music.playlist(now.playlist).map_or("", |p| p.name.as_str());
+    let open = row()
+        .key("floating-open")
+        .role("button")
+        .label("Open the music")
+        .focusable(true)
+        .w(180.0)
+        .h(44.0)
+        .px(8.0)
+        .gap(10.0)
+        .radius(9.0)
+        .items_center()
+        .hover(k.c.hover)
+        .on_press(|s: &mut State| {
+            if s.screen == Screen::Reader {
+                s.reader_bars = true;
+                s.music.panel = true;
+            } else {
+                s.show_music();
+            }
+        })
+        .child(rune::icon(&icons::MUSIC, 16.0).color(ink))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(words(title, 13.0, 600.0, k.c.text_base).truncate())
+                .child(quiet(k, if artist.is_empty() { list.to_string() } else { artist }).truncate()),
+        );
+    Some(
+        place
+            .h(56.0)
+            .px(8.0)
+            .gap(8.0)
+            .radius(15.0)
+            .child(open)
+            .child(buttons(s, k))
+            .child(volume(s, k).w(112.0))
+            .child(tool(k, "floating-fold", &icons::MINUS, "Make it small", fold)),
+    )
+}
+
 /// The panel in the reader: the song, and what this series is read to.
 pub fn panel(s: &State, k: &Kit, series: i64) -> El {
     let whole = col()
@@ -513,6 +700,14 @@ pub fn panel(s: &State, k: &Kit, series: i64) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(quiet(k, "This series is read to"))
         .child(row().w_full().flex_wrap().gaps(6.0, 6.0).children(chips.collect::<Vec<_>>()))
+        .child(new_list(k, series))
+}
+
+fn new_list(k: &Kit, series: i64) -> El {
+    button("New playlist for this series", &icons::PLUS)
+        .on_press(move |s: &mut State| s.playlist_for_series(series))
+        .build(k)
+        .key("music-new")
 }
 
 /// What a series can be read to, as labels and what they stand for. Empty without playlists.
