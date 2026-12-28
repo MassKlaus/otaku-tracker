@@ -203,6 +203,10 @@ fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
         "mode" => s.set_mode(match words()? {
             "manga" => ReadMode::Manga,
             "comic" => ReadMode::Comic,
+            "manga pairs" => ReadMode::MangaPairs,
+            "comic pairs" => ReadMode::ComicPairs,
+            "down" => ReadMode::Down,
+            "spaced" => ReadMode::Spaced,
             _ => ReadMode::Webtoon,
         }),
         "download" => {
@@ -220,7 +224,11 @@ fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
             s.plugin_from.replace_text(words()?);
             s.tab(Screen::Settings);
         }
+        "backup" => s.back_up(crate::backup::Why::Asked),
+        "restore" => s.ask_restore(words()?.into()),
+        "yes" => s.confirmed(),
         "check" => s.check_for_new(true),
+        "import" => s.import_backup(words()?.into()),
         "songs" => {
             let list = s.music.open.unwrap_or_else(|| s.new_playlist());
             s.add_songs(list, vec![words()?.into()]);
@@ -259,6 +267,9 @@ fn state(s: &State) -> Value {
         "plugin_work": s.plugin_work,
         "note": s.note.as_ref().map(|n| &n.text),
         "checking": s.checking,
+        "bringing": s.bringing,
+        "asking": s.confirm.as_ref().map(|c| &c.body),
+        "last_backup": s.last_backup,
         "music": {
             "playing": s.music.playing,
             "song": s.music.now.as_ref().map(|now| s.music.title(&now.song).0),

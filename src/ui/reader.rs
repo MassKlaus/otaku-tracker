@@ -3,8 +3,7 @@
 use rune::{
     Cx, Drag, El, Key, KeyEvent, Spring, SurfaceFit, Tx, WheelEvent, col, el, oklch, row,
 };
-use rune_kit::{IconButton, IconButtonVariant, Kit, SegmentedControl, Spinner};
-
+use rune_kit::{IconButton, IconButtonVariant, Kit, Spinner};
 
 use super::{busy, button, icons, open_link, primary, quiet, trouble, words};
 use crate::app::{Screen, State};
@@ -12,12 +11,12 @@ use crate::reader::{Opening, PagePixels, Reading, STRIP_END, TILE_HEIGHT, displa
 use crate::settings::Zoom;
 use crate::store::ReadMode;
 
-const MODES: [(ReadMode, &str); 3] =
-    [(ReadMode::Manga, "Right to left"), (ReadMode::Comic, "Left to right"), (ReadMode::Webtoon, "Strip")];
+/// The room between pages in `ReadMode::Spaced`.
+const GAP: f32 = 16.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
     let Some(reading) = &s.reading else { return el() };
-    let strip = s.mode() == ReadMode::Webtoon;
+    let strip = s.mode().is_strip();
     let room = cx.window_layout("reader").map_or([1180.0, 800.0], |r| [r[2], r[3]]);
     let page = match &reading.opening {
         Opening::Listing => busy(k, "Opening the chapter…"),
@@ -47,6 +46,9 @@ pub fn view(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
         if ready {
             whole = whole.child(bottom_bar(s, k, reading, strip));
         }
+        if s.layouts && ready {
+            whole = whole.child(layouts(s, k));
+        }
         if s.music.panel {
             whole = whole.child(super::music::panel(s, k, reading.series));
         }
@@ -69,7 +71,7 @@ fn share(s: &State, reading: &Reading, strip: bool) -> f32 {
         let max = s.strip_max.get();
         if max > 0.0 { (reading.strip_offset(s.strip_width.get()) / max).clamp(0.0, 1.0) } else { 0.0 }
     } else {
-        ((reading.page.get() + 1) as f32 / reading.count().max(1) as f32).min(1.0)
+        ((reading.spread(s.mode().is_pairs()).1 + 1) as f32 / reading.count().max(1) as f32).min(1.0)
     }
 }
 
@@ -126,8 +128,12 @@ fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
 }
 
 fn bottom_bar(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {
-    let page = (reading.page.get() + 1).min(reading.count());
-    let picked = MODES.iter().position(|(mode, _)| *mode == s.mode());
+    let count = reading.count();
+    let (first, last) = reading.spread(s.mode().is_pairs());
+    let page = match (first + 1, last + 1) {
+        (first, last) if last > first => format!("{first}-{last} / {count}"),
+        (first, _) => format!("{} / {count}", first.min(count)),
+    };
     let zoom = s.settings.zoom;
     let bar = row()
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
@@ -137,15 +143,14 @@ fn bottom_bar(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {
         .items_center()
         .child(
             row().w(76.0).child(
-                words(format!("{page} / {}", reading.count()), 13.0, 560.0, k.c.text_base).key("page-number"),
+                words(page, 13.0, 560.0, k.c.text_base).key("page-number"),
             ),
         )
         .child(slider(s, k, reading, strip))
         .child(
-            SegmentedControl::new(&MODES.map(|(_, label)| label), picked)
-                .label("Layout")
-                .fit()
-                .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.set_mode(MODES[i].0))
+            rune_kit::Button::new(s.mode().label())
+                .help("Change the layout")
+                .on_press(|s: &mut State| s.layouts = !s.layouts)
                 .build(k)
                 .key("mode"),
         )
@@ -182,10 +187,49 @@ fn bottom_bar(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {
     panel(k, bar.key("reader-bottom"))
 }
 
+/// The ways to lay out a chapter, to pick one for this series.
+fn layouts(s: &State, k: &Kit) -> El {
+    let now = s.mode();
+    let ways = ReadMode::ALL.iter().map(|mode| {
+        let on = *mode == now;
+        let mut way = row()
+            .key(format!("mode-{mode:?}"))
+            .role("button")
+            .label(mode.label())
+            .checked(on)
+            .focusable(true)
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .radius(8.0)
+            .items_center()
+            .hover(k.c.hover)
+            .on_press(move |s: &mut State| {
+                s.layouts = false;
+                s.set_mode(*mode);
+            })
+            .child(words(mode.label(), 13.0, if on { 640.0 } else { 500.0 }, k.c.text_base).grow(1.0));
+        if on {
+            way = way.child(rune::icon(&icons::CHECK, 15.0).color(k.c.icon_accent));
+        }
+        way
+    });
+    col()
+        .key("layouts")
+        .pin(None, None, Some(18.0), Some(72.0))
+        .w(250.0)
+        .padding(7.0)
+        .radius(13.0)
+        .fill(k.c.surface_base)
+        .shadow(8.0, 30.0, rune::Color::BLACK.alpha(0.5))
+        .hit()
+        .children(ways.collect::<Vec<_>>())
+}
+
 /// Where in the chapter the screen is; pressing or dragging along it moves there.
 fn slider(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {
     // Right to left, a chapter begins at the right.
-    let mirrored = s.mode() == ReadMode::Manga;
+    let mirrored = s.mode().is_leftward();
     let share = share(s, reading, strip);
     let count = reading.count();
     let mut track = row().w_full().h(4.0).radius(2.0).fill(k.c.border_strong);
@@ -276,7 +320,9 @@ fn chapter_end(s: &State, k: &Kit) -> El {
 fn strip_view(s: &State, cx: &mut Cx<State>, k: &Kit, reading: &Reading, room: [f32; 2]) -> El {
     let native = reading.sizes.iter().map(|(w, _)| *w).find(|w| *w > 0).unwrap_or(800);
     let width = strip_width(s.settings.zoom, room[0], native, cx.env().scale);
-    let pages: f32 = reading.sizes.iter().map(|size| display_height(size, width)).sum();
+    let gap = if s.mode() == ReadMode::Spaced { GAP } else { 0.0 };
+    reading.gap.set(gap);
+    let pages: f32 = reading.sizes.iter().map(|size| display_height(size, width) + gap).sum();
     let max = (pages + STRIP_END - room[1]).max(0.0);
     s.strip_width.set(width);
     s.strip_max.set(max);
@@ -308,7 +354,7 @@ fn strip_view(s: &State, cx: &mut Cx<State>, k: &Kit, reading: &Reading, room: [
             }
             cells.push(cell);
         }
-        y += height;
+        y += height + gap;
     }
     let end = col().key("strip-end").absolute(0.0, y).size(room[0], STRIP_END).center().child(chapter_end(s, k));
     el().key("strip")
@@ -348,37 +394,57 @@ fn paged_view(s: &State, cx: &mut Cx<State>, k: &Kit, reading: &Reading, room: [
     if page >= reading.count() {
         return turning(s, col().w_full().h_full().center().child(chapter_end(s, k)), [0.0; 2]);
     }
-    let (w, h) = reading.size(page);
-    let fit = (room[0] / w as f32).min(room[1] / h as f32);
+    let (first, last) = reading.spread(s.mode().is_pairs());
+    // Pages side by side are drawn equally tall.
+    let h = (first..=last).map(|page| reading.size(page).1).max().unwrap_or(1);
+    let wide = |page: usize| {
+        let (w, own) = reading.size(page);
+        w as f32 * h as f32 / own as f32
+    };
+    let w: f32 = (first..=last).map(wide).sum();
+    let fit = (room[0] / w).min(room[1] / h as f32);
     let scale = match s.settings.zoom {
         Zoom::Factor(z) => fit * z,
         Zoom::Original => 1.0 / cx.env().scale.max(0.5),
     };
-    let (width, height) = ((w as f32 * scale).max(1.0), (h as f32 * scale).max(1.0));
+    let (width, height) = ((w * scale).max(1.0), (h as f32 * scale).max(1.0));
     let over = [((width - room[0]) / 2.0).max(0.0), ((height - room[1]) / 2.0).max(0.0)];
     // An enlarged page starts at its top, on the side reading starts from.
-    let side = match s.mode() {
-        ReadMode::Manga => -over[0],
-        _ => over[0],
-    };
+    let side = if s.mode().is_leftward() { -over[0] } else { over[0] };
     let shift = [side + reading.pan[0], over[1] + reading.pan[1]];
-    let ready = reading.pixels[page].ready() && !reading.failed.contains_key(&page);
-    let sheet = if ready {
-        picture(&reading.pixels[page], (w, h), width).absolute(
+    let ready = |page: usize| reading.pixels[page].ready() && !reading.failed.contains_key(&page);
+    let sheet = if first == last && !ready(first) {
+        col().w_full().h_full().center().child(stand_in(k, reading, first))
+    } else {
+        let mut pages: Vec<usize> = (first..=last).collect();
+        if s.mode().is_leftward() {
+            pages.reverse();
+        }
+        let mut x = 0.0;
+        let pages = pages.into_iter().map(|page| {
+            let own = wide(page) * scale;
+            let drawn = if ready(page) {
+                picture(&reading.pixels[page], reading.size(page), own)
+            } else {
+                col().size(own, height).center().child(stand_in(k, reading, page))
+            };
+            x += own;
+            drawn.absolute(x - own, 0.0)
+        });
+        el().size(width, height).children(pages.collect::<Vec<_>>()).absolute(
             ((room[0] - width) / 2.0 + shift[0].clamp(-over[0], over[0])).round(),
             ((room[1] - height) / 2.0 + shift[1].clamp(-over[1], over[1])).round(),
         )
-    } else {
-        col().w_full().h_full().center().child(stand_in(k, reading, page))
     };
-    turning(s, sheet.key(format!("sheet-{page}")), over)
+    turning(s, sheet.key(format!("sheet-{first}")), over)
 }
 
 /// A page with its left and right thirds to press for turning, and its middle for the bars.
 fn turning(s: &State, sheet: El, over: [f32; 2]) -> El {
-    let manga = s.mode() == ReadMode::Manga;
+    let manga = s.mode().is_leftward();
+    let pairs = s.mode().is_pairs();
     let zone = |key: &'static str, label: &'static str, grow: f32, by: isize| {
-        el().key(key).role("button").label(label).h_full().grow(grow).no_focus_ring().on_press_tx(
+        el().key(key).role("button").label(label).w_full().h_full().grow(grow).no_focus_ring().on_press_tx(
             move |s: &mut State, tx: &mut Tx| {
                 tx.instant();
                 match by {
@@ -389,10 +455,12 @@ fn turning(s: &State, sheet: El, over: [f32; 2]) -> El {
         )
     };
     let failed = s.reading.as_ref().is_some_and(|r| {
-        r.page.get() >= r.count() || r.failed.contains_key(&r.page.get())
+        let (first, last) = r.spread(pairs);
+        first >= r.count() || (first..=last).any(|page| r.failed.contains_key(&page))
     });
     let forward = if manga { -1 } else { 1 };
-    let zones = row()
+    let zones = if s.mode() == ReadMode::Down { col() } else { row() };
+    let zones = zones
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -420,12 +488,12 @@ fn turning(s: &State, sheet: El, over: [f32; 2]) -> El {
 /// Moves an enlarged page within what of it is off the screen: it starts at one corner, so it
 /// can go twice the overhang one way and none the other.
 fn pan(s: &mut State, dx: f32, dy: f32, over: [f32; 2]) {
-    let x = if s.mode() == ReadMode::Manga { [0.0, 2.0 * over[0]] } else { [-2.0 * over[0], 0.0] };
+    let x = if s.mode().is_leftward() { [0.0, 2.0 * over[0]] } else { [-2.0 * over[0], 0.0] };
     s.pan_or_turn(dx, dy, x, [-2.0 * over[1], 0.0]);
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let strip = s.mode() == ReadMode::Webtoon;
+    let strip = s.mode().is_strip();
     let screenful = s.strip_height.get() * 0.85;
     // In a strip, going on from its end goes to the next chapter.
     let on = |s: &mut State| {
@@ -435,11 +503,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.scroll_by(screenful);
         }
     };
-    let left = if s.mode() == ReadMode::Manga { 1 } else { -1 };
+    let left = if s.mode().is_leftward() { 1 } else { -1 };
     if !strip {
         tx.instant();
     }
     match &ev.key {
+        Key::Escape if s.layouts => s.layouts = false,
         Key::Escape => s.close_reader(),
         Key::Down if strip => s.scroll_by(140.0),
         Key::Up if strip => s.scroll_by(-140.0),

@@ -11,13 +11,16 @@ mod bridge;
 mod browse;
 #[cfg(feature = "bundle")]
 mod bundle;
+mod backup;
 mod cache;
+mod categories;
 mod debug;
 mod download;
 mod fetch;
 #[cfg(windows)]
 mod icon;
 mod images;
+mod import;
 mod library;
 mod migrate;
 mod model;

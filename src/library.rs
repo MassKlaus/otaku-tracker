@@ -72,6 +72,7 @@ impl State {
             Ok(manga) => {
                 let source = manga.source.clone();
                 record.absorb(manga, now_ms());
+                record.catch_up();
                 if record.branch.is_none() {
                     record.branch = record.manga.branch_in(&self.settings.languages);
                 }
@@ -227,10 +228,32 @@ impl State {
             }
             return;
         }
-        let Some(handle) = self.handle.clone() else { return };
+        if self.handle.is_none() {
+            return;
+        }
         self.checking = Some((0, series.len()));
         self.settings.checked_at = now_ms();
         self.save_settings();
+        self.read_all_series(series, |s| &mut s.checking, move |s| {
+            s.checking = None;
+            let (series, chapters) =
+                s.with_new().iter().fold((0, 0), |(n, c), r| (n + 1, c + r.fresh.len()));
+            if chapters > 0 {
+                s.say(format!("{} in {}", count(chapters, "new chapter"), count(series, "series")));
+            } else if asked {
+                s.say("No new chapters");
+            }
+        });
+    }
+
+    /// Reads many series from their sites, a few at a time, and counts them off.
+    pub fn read_all_series(
+        &mut self,
+        series: Vec<Manga>,
+        progress: fn(&mut State) -> &mut Option<(usize, usize)>,
+        done: impl FnOnce(&mut State) + Send + 'static,
+    ) {
+        let Some(handle) = self.handle.clone() else { return };
         let bridge = self.bridge.clone();
         std::thread::spawn(move || {
             let next = AtomicUsize::new(0);
@@ -242,7 +265,7 @@ impl State {
                             let answer = bridge.details(manga);
                             handle.update(move |s: &mut State, _| {
                                 s.series_loaded(id, answer);
-                                if let Some((done, _)) = &mut s.checking {
+                                if let Some((done, _)) = progress(s) {
                                     *done += 1;
                                 }
                             });
@@ -250,16 +273,7 @@ impl State {
                     });
                 }
             });
-            handle.update(move |s: &mut State, _| {
-                s.checking = None;
-                let (series, chapters) =
-                    s.with_new().iter().fold((0, 0), |(n, c), r| (n + 1, c + r.fresh.len()));
-                if chapters > 0 {
-                    s.say(format!("{} in {}", count(chapters, "new chapter"), count(series, "series")));
-                } else if asked {
-                    s.say("No new chapters");
-                }
-            });
+            handle.update(move |s: &mut State, _| done(s));
         });
     }
 

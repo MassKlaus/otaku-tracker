@@ -48,6 +48,52 @@ pub enum ReadMode {
     /// One long strip to scroll, as webtoons are drawn.
     #[default]
     Webtoon,
+    /// Two pages side by side, turning right to left.
+    MangaPairs,
+    /// Two pages side by side, turning left to right.
+    ComicPairs,
+    /// One page at a time, turning downwards.
+    Down,
+    /// A strip with some room between its pages.
+    Spaced,
+}
+
+impl ReadMode {
+    pub const ALL: [ReadMode; 7] = [
+        ReadMode::Manga,
+        ReadMode::Comic,
+        ReadMode::MangaPairs,
+        ReadMode::ComicPairs,
+        ReadMode::Down,
+        ReadMode::Webtoon,
+        ReadMode::Spaced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReadMode::Manga => "Right to left",
+            ReadMode::Comic => "Left to right",
+            ReadMode::MangaPairs => "Two pages, right to left",
+            ReadMode::ComicPairs => "Two pages, left to right",
+            ReadMode::Down => "Top to bottom",
+            ReadMode::Webtoon => "Strip",
+            ReadMode::Spaced => "Strip with gaps",
+        }
+    }
+
+    /// Scrolled, rather than turned page by page.
+    pub fn is_strip(self) -> bool {
+        matches!(self, ReadMode::Webtoon | ReadMode::Spaced)
+    }
+
+    /// Begins at the right.
+    pub fn is_leftward(self) -> bool {
+        matches!(self, ReadMode::Manga | ReadMode::MangaPairs)
+    }
+
+    pub fn is_pairs(self) -> bool {
+        matches!(self, ReadMode::MangaPairs | ReadMode::ComicPairs)
+    }
 }
 
 /// Where a series stands for the reader.
@@ -59,6 +105,8 @@ pub enum Shelf {
     Paused,
     Finished,
     Dropped,
+    /// One of the reader's own, by its number in the settings.
+    Own(u64),
 }
 
 impl Shelf {
@@ -72,6 +120,8 @@ impl Shelf {
             Shelf::Paused => "On hold",
             Shelf::Finished => "Finished",
             Shelf::Dropped => "Dropped",
+            // `State::shelf_label` knows its name.
+            Shelf::Own(_) => "Category",
         }
     }
 }
@@ -138,6 +188,9 @@ pub struct Record {
     /// The playlist it is read to, when that isn't the one of its kind (see `music`).
     #[serde(default)]
     pub music: Option<u64>,
+    /// Where it was read to on a phone, until the chapters are known (see `import`).
+    #[serde(default)]
+    pub reached: Option<Place>,
 }
 
 impl Record {

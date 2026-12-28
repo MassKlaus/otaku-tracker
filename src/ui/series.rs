@@ -83,17 +83,26 @@ fn about_panel(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) -> El {
             panel = panel.child(quiet(k, next.label()).truncate());
         }
     }
+    const NEW_CATEGORY: &str = "New category";
+    let labels: Vec<String> = s.shelves().into_iter().map(|shelf| s.shelf_label(shelf)).collect();
     let mut options = vec![NOT_KEPT];
-    options.extend(Shelf::ALL.iter().map(|shelf| shelf.label()));
+    options.extend(labels.iter().map(String::as_str));
+    options.push(NEW_CATEGORY);
+    let current = s.shelf_label(r.shelf);
     let shelf = Select::new("series-shelf", &options)
         .label("Library shelf")
         .width(232.0)
-        .current(Some(if r.in_library { r.shelf.label() } else { NOT_KEPT }))
+        .current(Some(if r.in_library { current.as_str() } else { NOT_KEPT }))
         .open(s.menu == Some("series-shelf"))
         .on_toggle(|s: &mut State| s.toggle_menu("series-shelf"))
         .on_close(|s: &mut State| s.menu = None)
-        .on_choose(move |s: &mut State, label: &str, _: &mut Tx| {
-            s.set_shelf(id, Shelf::ALL.into_iter().find(|shelf| shelf.label() == label));
+        .on_choose(move |s: &mut State, label: &str, tx: &mut Tx| {
+            if label == NEW_CATEGORY {
+                s.name_category(None, Some(id));
+                tx.focus("category-name", true);
+            } else {
+                s.set_shelf(id, s.shelf_named(label));
+            }
         });
     panel = panel.child(if r.in_library {
         shelf.build(k, layer)

@@ -17,7 +17,9 @@ use crate::download::{DownloadManager, Order, QueueSnapshot, SavedQueue};
 use crate::images::Images;
 use crate::library::{Picker, Selection};
 use crate::model::{Manga, SourceInfo};
-use crate::music::{Music, Saved};
+use crate::music::{self, Music};
+use crate::backup::Saved;
+use crate::categories::Naming;
 use crate::reader::Reading;
 use crate::settings::Settings;
 use crate::store::{self, Record, Shelf, Store};
@@ -76,6 +78,8 @@ pub enum Act {
     InstallPlugin,
     RemovePlugin(String),
     DeletePlaylist(u64),
+    DeleteCategory(u64),
+    Restore,
 }
 
 pub struct State {
@@ -114,7 +118,14 @@ pub struct State {
     pub history_query: TextEdit,
     /// Checking for new chapters: how many series are done, and how many there are.
     pub checking: Option<(usize, usize)>,
+    /// How many of the series from a phone have been read from their sites.
+    pub bringing: Option<(usize, usize)>,
     pub picker: Option<Picker>,
+    pub naming: Option<Naming>,
+    /// A backup that was read, waiting for a yes to take its place.
+    pub restoring: Option<Saved>,
+    /// The file name of the newest backup.
+    pub last_backup: Option<String>,
     pub selection: Option<Selection>,
 
     pub query: TextEdit,
@@ -138,6 +149,8 @@ pub struct State {
     pub reading: Option<Reading>,
     /// The bars around the page being read.
     pub reader_bars: bool,
+    /// The list of layouts is open in the reader.
+    pub layouts: bool,
     pub strip_width: Cell<f32>,
     pub strip_max: Cell<f32>,
     pub strip_height: Cell<f32>,
@@ -169,6 +182,7 @@ impl State {
         s.sources = store::load("sources.json").unwrap_or_default();
         s.health = store::load("health.json").unwrap_or_default();
         s.measure_songs();
+        s.back_up_if_due();
         s.start_engine();
         s.rescan_cache();
         s.task(
@@ -196,7 +210,7 @@ impl State {
         let tell = handle.clone().map(|handle| -> Arc<dyn Fn(audio::Event) + Send + Sync> {
             Arc::new(move |event| handle.update(move |s: &mut State, _: &mut Tx| s.music_event(event)))
         });
-        let saved = if handle.is_some() { store::load("music.json").unwrap_or_default() } else { Saved::default() };
+        let saved = if handle.is_some() { store::load("music.json").unwrap_or_default() } else { music::Saved::default() };
         let music = Music::new(saved, tell);
         let bridge = Bridge::new(store::data_dir().join("bridge"), handle.is_some());
         let downloads =
@@ -229,7 +243,11 @@ impl State {
             library_query: TextEdit::new(""),
             history_query: TextEdit::new(""),
             checking: None,
+            bringing: None,
             picker: None,
+            naming: None,
+            restoring: None,
+            last_backup: None,
             selection: None,
             query: TextEdit::new(""),
             search: None,
@@ -243,6 +261,7 @@ impl State {
             popular: Vec::new(),
             reading: None,
             reader_bars: true,
+            layouts: false,
             strip_width: Cell::new(700.0),
             strip_max: Cell::new(0.0),
             strip_height: Cell::new(700.0),
@@ -318,6 +337,8 @@ impl State {
             Act::InstallPlugin => self.install_plugin(),
             Act::RemovePlugin(id) => self.remove_plugin(id),
             Act::DeletePlaylist(id) => self.delete_playlist(id),
+            Act::DeleteCategory(id) => self.delete_category(id),
+            Act::Restore => self.restore(),
         }
     }
 

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::categories::Category;
 use crate::download::DownloadConfig;
 use crate::store::ReadMode;
 
@@ -107,6 +108,12 @@ pub struct Settings {
     pub sort: LibrarySort,
     pub newest_first: bool,
     pub searches: Vec<String>,
+    /// The library's shelves besides the ones that come with the app.
+    pub categories: Vec<Category>,
+    /// Make a backup once a day.
+    pub backups: bool,
+    /// Where backups go; empty means beside the app's data.
+    pub backup_folder: String,
 }
 
 /// English sources that read well from start to end when they were last tried (see
@@ -145,6 +152,9 @@ impl Default for Settings {
             sort: LibrarySort::LastRead,
             newest_first: true,
             searches: Vec::new(),
+            categories: Vec::new(),
+            backups: true,
+            backup_folder: String::new(),
         }
     }
 }

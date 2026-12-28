@@ -3,8 +3,9 @@
 use rune::{El, FileDialogOptions, FileDialogResult, Tx, col, el, row};
 use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
 
-use super::{EDGE, button, facts, header, icon_button, icons, primary, quiet, scroll, section, size_label, words};
+use super::{EDGE, button, chip, facts, header, icon_button, icons, primary, quiet, scroll, section, size_label, words};
 use crate::app::{Act, Screen, State};
+use crate::backup::Why;
 use crate::library::count;
 use crate::settings::{Appearance, Settings};
 use crate::store::ReadMode;
@@ -30,15 +31,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                     set.appearance,
                     |s| &mut s.appearance,
                 ),
-                choice(
-                    k,
-                    "Layout of new series",
-                    "Each series keeps the one you pick while reading it.",
-                    &["Right to left", "Left to right", "Strip"],
-                    [ReadMode::Manga, ReadMode::Comic, ReadMode::Webtoon],
-                    set.mode,
-                    |s| &mut s.mode,
-                ),
+                layout(s, k),
                 switch(k, "Look for new chapters", "When the app starts, for the series in your library.", set.check_updates, |s| {
                     &mut s.check_updates
                 }),
@@ -91,6 +84,8 @@ pub fn view(s: &State, k: &Kit) -> El {
             ],
         ))
         .child(storage(s, k))
+        .child(backups(s, k))
+        .child(phone(s, k))
         .child(sources(s, k))
         .child(quiet(k, format!("Otaku Tracker {}", env!("CARGO_PKG_VERSION"))));
     col().w_full().h_full().child(header(s, k, "Settings", "", row())).child(scroll(k, "settings", page))
@@ -282,4 +277,95 @@ fn sources(s: &State, k: &Kit) -> El {
             .child(row().w_full().gap(8.0).items_center().child(from).child(file).child(install)),
     );
     group(k, "Sources and plugins", lines)
+}
+
+fn layout(s: &State, k: &Kit) -> El {
+    let ways = ReadMode::ALL.iter().map(|mode| {
+        chip(k, format!("layout-{mode:?}"), mode.label().to_string(), s.settings.mode == *mode)
+            .fill(if s.settings.mode == *mode { k.c.text_base } else { k.c.bg_deep })
+            .on_press(move |s: &mut State| {
+                s.settings.mode = *mode;
+                s.save_settings();
+            })
+    });
+    col()
+        .w_full()
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            col()
+                .gap(2.0)
+                .child(words("Layout of new series", 13.5, 540.0, k.c.text_base))
+                .child(quiet(k, "Each series keeps the one you pick while reading it.")),
+        )
+        .child(row().w_full().flex_wrap().gaps(6.0, 6.0).children(ways.collect::<Vec<_>>()))
+}
+
+fn backups(s: &State, k: &Kit) -> El {
+    let now = rune_kit::Button::new("Back up now")
+        .on_press(|s: &mut State| s.back_up(Why::Asked))
+        .build(k)
+        .key("backup-now");
+    let folder = rune_kit::Button::new("Change")
+        .on_press_tx(|_: &mut State, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Choose a folder for backups".into(), ..Default::default() };
+            tx.open_folder(options, |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
+                if let Some(path) = s.chosen_path(answer) {
+                    s.settings.backup_folder = path.to_string_lossy().into_owned();
+                    s.save_settings();
+                    s.back_up_if_due();
+                }
+            });
+        })
+        .build(k)
+        .key("backup-folder");
+    let restore = rune_kit::Button::new("Choose backup")
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            let options = FileDialogOptions {
+                title: "Choose a backup of Otaku Tracker".into(),
+                directory: Some(s.backup_folder()),
+                ..Default::default()
+            }
+            .filter("Backups", &["zip"]);
+            tx.open_file(options, |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
+                if let Some(path) = s.chosen_path(answer) {
+                    s.ask_restore(path);
+                }
+            });
+        })
+        .build(k)
+        .key("backup-restore");
+    let last = s.last_backup.as_ref().map_or("None made yet.".to_string(), |name| format!("The last one is {name}."));
+    group(
+        k,
+        "Backup",
+        vec![
+            switch(k, "Back up every day", "When the app starts. The last 14 are kept.", s.settings.backups, |s| {
+                &mut s.backups
+            }),
+            line(k, "Back up", &format!("Library, history, playlists, anime list and settings. {last}"), now),
+            // A folder that is synced, such as OneDrive's, keeps them safe from this computer too.
+            line(k, "Folder", &s.backup_folder().to_string_lossy().replace('\\', "\\\u{200b}"), folder),
+            line(k, "Restore", "Goes back to how things were in a backup.", restore),
+        ],
+    )
+}
+
+fn phone(s: &State, k: &Kit) -> El {
+    let choose = rune_kit::Button::new("Choose backup")
+        .disabled(s.bringing.is_some())
+        .on_press_tx(|_: &mut State, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Choose a backup of Futon or Kotatsu".into(), ..Default::default() }
+                .filter("Backups", &["zip", "bk"]);
+            tx.open_file(options, |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
+                if let Some(path) = s.chosen_path(answer) {
+                    s.import_backup(path);
+                }
+            });
+        })
+        .build(k)
+        .key("import-backup");
+    let about = "Takes over what you read in Futon or Kotatsu. The later place counts, and nothing you read here \
+                 is lost. Make the backup in the phone app's settings.";
+    group(k, "Phone", vec![line(k, "Catch up with your phone", about, choose)])
 }

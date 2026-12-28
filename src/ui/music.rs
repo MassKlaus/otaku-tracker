@@ -590,7 +590,7 @@ fn pick_row(s: &State, k: &Kit, list: u64, series: i64) -> El {
 pub fn floating(s: &State, k: &Kit) -> Option<El> {
     let now = s.music.now.as_ref()?;
     let reading = s.screen == Screen::Reader;
-    if s.screen == Screen::Music || (reading && s.reader_bars && s.music.panel) {
+    if s.screen == Screen::Music || (reading && s.reader_bars && s.layouts) || (reading && s.reader_bars && s.music.panel) {
         return None;
     }
     let ink = if s.music.playing { k.c.icon_accent } else { k.c.icon_muted };

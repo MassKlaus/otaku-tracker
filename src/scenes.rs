@@ -48,6 +48,22 @@ pub const ALL: &[Scene] = &[
     ("reader-music", reader_music),
     ("settings", |s| at(s, Screen::Settings)),
     ("reader", |s| reading(s, ReadMode::Webtoon)),
+    ("reader-pairs", |s| reading(s, ReadMode::MangaPairs)),
+    ("reader-spaced", |s| {
+        reading(s, ReadMode::Spaced);
+        s.layouts = true;
+    }),
+    ("categories", |s| {
+        at(s, Screen::Library);
+        s.shelf_for("Night reads");
+        s.shelf_for("With a friend");
+        s.set_shelf(3, Some(crate::store::Shelf::Own(1)));
+        s.shelf = Some(crate::store::Shelf::Own(1));
+    }),
+    ("category-new", |s| {
+        at(s, Screen::Library);
+        s.name_category(None, None);
+    }),
     ("reader-manga", |s| reading(s, ReadMode::Manga)),
     ("reader-end", reader_end),
     ("reader-trouble", reader_trouble),

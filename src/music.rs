@@ -238,7 +238,7 @@ impl State {
             // Names in many languages say nothing, names in one of the two do.
             _ if korean != japanese => if korean { Kind::Manhwa } else { Kind::Manga },
             "MANHWA" => Kind::Manhwa,
-            _ if record.mode == Some(ReadMode::Webtoon) => Kind::Manhwa,
+            _ if record.mode.is_some_and(ReadMode::is_strip) => Kind::Manhwa,
             _ => Kind::Manga,
         }
     }
@@ -655,6 +655,22 @@ impl State {
         if self.music.scanning.is_empty() || self.music.saved.songs.len() % 25 == 0 {
             self.save_music();
         }
+        self.measure_songs();
+    }
+
+    /// Takes over other playlists, with nothing playing.
+    pub fn replace_music(&mut self, saved: Saved) {
+        self.music.player.go(false);
+        self.music.playing = false;
+        self.music.now = None;
+        self.music.next = None;
+        self.music.open = None;
+        self.music.player.set_volume(saved.volume);
+        self.music.saved = saved;
+        if let Some(first) = self.music.saved.playlists.first().map(|p| p.id) {
+            self.show_playlist(first);
+        }
+        self.save_music();
         self.measure_songs();
     }
 

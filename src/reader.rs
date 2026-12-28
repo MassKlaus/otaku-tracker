@@ -101,6 +101,8 @@ pub struct Reading {
     within: f32,
     /// The bottom of the strip is on screen.
     pub at_end: Cell<bool>,
+    /// The room between the pages of a strip, in points.
+    pub gap: Cell<f32>,
     /// The size of each page, or zeros until it is known.
     pub sizes: Vec<(u32, u32)>,
     pub pixels: Vec<PagePixels>,
@@ -137,6 +139,7 @@ impl Reading {
             native: Cell::new(0.0),
             within: 0.0,
             at_end: Cell::new(false),
+            gap: Cell::new(0.0),
             sizes: Vec::new(),
             pixels: Vec::new(),
             failed: HashMap::new(),
@@ -217,18 +220,19 @@ impl Reading {
         let page = self.page.get().min(self.count().saturating_sub(1));
         let above: f32 = self.sizes[..page].iter().map(|s| display_height(s, width)).sum();
         let (w, h) = self.size(page);
-        above + self.native.get().clamp(0.0, h as f32) * width / w as f32
+        let gap = self.gap.get();
+        above + gap * page as f32 + (self.native.get() * width / w as f32).clamp(0.0, width * h as f32 / w as f32 + gap)
     }
 
     /// Puts the top of the screen `offset` points down the strip.
     pub fn place_at(&self, offset: f32, width: f32) {
         let mut y = 0.0;
         for (page, size) in self.sizes.iter().enumerate() {
-            let height = display_height(size, width);
+            let height = display_height(size, width) + self.gap.get();
             if offset < y + height || page + 1 == self.count() {
-                let (w, h) = size_or_guess(Some(size));
+                let (w, _) = size_or_guess(Some(size));
                 self.page.set(page);
-                self.native.set(((offset - y) * w as f32 / width).clamp(0.0, h as f32));
+                self.native.set((offset - y).clamp(0.0, height) * w as f32 / width);
                 return;
             }
             y += height;
@@ -244,7 +248,25 @@ impl Reading {
     }
 
     fn within(&self) -> f32 {
-        self.native.get() / self.size(self.page.get()).1 as f32
+        (self.native.get() / self.size(self.page.get()).1 as f32).min(1.0)
+    }
+
+    /// The first and the last page on screen, reading page by page. In `pairs` the cover is alone,
+    /// and so is a picture that is drawn over two pages.
+    pub fn spread(&self, pairs: bool) -> (usize, usize) {
+        let page = self.page.get();
+        if !pairs || page == 0 || page >= self.count() {
+            return (page, page);
+        }
+        let wide = |page: usize| self.size(page).0 > self.size(page).1;
+        let mut first = 1;
+        loop {
+            let last = if wide(first) || first + 1 >= self.count() || wide(first + 1) { first } else { first + 1 };
+            if page <= last {
+                return (first, last);
+            }
+            first = last + 1;
+        }
     }
 }
 
@@ -417,7 +439,7 @@ impl State {
         let mode = self.mode();
         let Some(reading) = self.reading.take() else { return };
         let start = match reading.opening {
-            Opening::Ready if mode == ReadMode::Webtoon => {
+            Opening::Ready if mode.is_strip() => {
                 Start::Page(reading.page.get(), reading.within())
             }
             Opening::Ready => Start::Page(reading.page.get(), 0.0),
@@ -443,14 +465,14 @@ impl State {
 
     /// Remembers where reading is, and that the chapter is read once its end was on screen.
     pub fn record_place(&mut self) {
-        let strip = self.mode() == ReadMode::Webtoon;
+        let (strip, pairs) = (self.mode().is_strip(), self.mode().is_pairs());
         let Some(reading) = &mut self.reading else { return };
         if !matches!(reading.opening, Opening::Ready) || reading.count() == 0 {
             return;
         }
         let last = reading.count() - 1;
         let page = reading.page.get().min(last);
-        let done = if strip { reading.at_end.get() } else { reading.page.get() >= last };
+        let done = if strip { reading.at_end.get() } else { reading.spread(pairs).1 >= last };
         let within = if strip && !done { reading.within() } else { 0.0 };
         let now = (page, within, done);
         // Moving less than a screen or so within a tall page isn't worth a write.
@@ -538,7 +560,7 @@ impl State {
         if by > 0 && was_read && self.settings.auto_delete_read {
             self.task(move |_| cache::forget_chapter(&key), |s, ()| s.rescan_cache());
         }
-        let start = if by < 0 && self.mode() != ReadMode::Webtoon {
+        let start = if by < 0 && !self.mode().is_strip() {
             Start::LastPage
         } else {
             Start::Page(0, 0.0)
@@ -548,6 +570,7 @@ impl State {
 
     /// Goes a page forward or back, and on to the next chapter past the end.
     pub fn turn_page(&mut self, by: isize) {
+        let pairs = self.mode().is_pairs();
         let Some(reading) = &mut self.reading else { return };
         if !matches!(reading.opening, Opening::Ready) {
             return;
@@ -555,8 +578,10 @@ impl State {
         reading.pan = [0.0; 2];
         reading.turning = 0.0;
         self.reader_bars = false;
-        let page = reading.page.get();
-        match page.checked_add_signed(by) {
+        // Two pages side by side are turned together.
+        let (first, last) = reading.spread(pairs);
+        let next = if by > 0 { Some(last + 1) } else { first.checked_sub(1) };
+        match next {
             // One past the last page is the card that ends the chapter.
             Some(next) if next <= reading.count() => {
                 reading.page.set(next);
@@ -750,6 +775,37 @@ pub mod tests {
         let reading = s.reading.as_ref().unwrap();
         assert_eq!((reading.page.get(), reading.native.get()), (1, 200.0));
         assert_eq!(reading.strip_offset(400.0), 2100.0);
+    }
+
+    #[test]
+    fn two_pages_are_turned_together_but_not_wide_ones() {
+        let tall = (800, 1200);
+        let mut s = reading(&[tall, tall, tall, (1600, 1200), tall, tall, tall], ReadMode::MangaPairs);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(s.reading.as_ref().unwrap().spread(true));
+            s.turn_page(1);
+        }
+        assert_eq!(seen, [(0, 0), (1, 2), (3, 3), (4, 5), (6, 6)]);
+        assert!(s.record(1).unwrap().last.as_ref().unwrap().done);
+        s.turn_page(-1);
+        s.turn_page(-1);
+        assert_eq!(s.reading.as_ref().unwrap().spread(true), (4, 5));
+    }
+
+    #[test]
+    fn a_strip_with_gaps_scrolls_through_them() {
+        let mut s = reading(&[(800, 800), (800, 800), (800, 800)], ReadMode::Spaced);
+        s.strip_width.set(400.0);
+        s.strip_max.set(1500.0);
+        s.reading.as_ref().unwrap().gap.set(20.0);
+        for step in 1..=100 {
+            s.scroll_by(5.0);
+            let at = s.reading.as_ref().unwrap().strip_offset(400.0);
+            assert!((at - 5.0 * step as f32).abs() < 0.1, "{at} after {step} steps");
+        }
+        (0..100).for_each(|_| s.scroll_by(-5.0));
+        assert!(s.reading.as_ref().unwrap().strip_offset(400.0) < 0.1);
     }
 
     #[test]

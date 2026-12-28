@@ -68,6 +68,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ),
         );
     }
+    if let Some(naming) = &s.naming {
+        ui::library::naming(k, naming, &mut layer);
+    }
     if let Some(confirm) = &s.confirm {
         Dialog::new("confirm", confirm.title.clone())
             .open(true)
@@ -210,6 +213,9 @@ fn doing(s: &State, k: &Kit) -> Vec<El> {
     }
     if let Some((done, all)) = s.checking {
         lines.push(line(format!("New chapters: {done} of {all}")));
+    }
+    if let Some((done, all)) = s.bringing {
+        lines.push(line(format!("From your phone: {done} of {all}")));
     }
     if let Some(what) = s.plugin_work {
         lines.push(line(what.to_string()));

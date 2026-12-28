@@ -256,3 +256,35 @@ fn music_is_controlled_from_any_screen() {
     press(&mut rt, "floating-open");
     assert!(rt.state.music.panel && rt.state.reader_bars);
 }
+
+#[test]
+fn the_layout_is_picked_in_the_reader() {
+    let mut rt = open("reader");
+    press(&mut rt, "mode");
+    press(&mut rt, "mode-MangaPairs");
+    assert!(rt.state.mode() == ReadMode::MangaPairs && !rt.state.layouts);
+    settle(&mut rt);
+    rt.update(|s, _| s.go_to_page(1));
+    settle(&mut rt);
+    click(&mut rt, 100.0, 400.0);
+    assert_eq!(page(&rt), 3, "both pages are turned");
+    rt.update(|s, _| s.set_mode(ReadMode::Down));
+    settle(&mut rt);
+    click(&mut rt, 620.0, 760.0);
+    assert_eq!(page(&rt), 4, "the lower part goes on");
+}
+
+#[test]
+fn a_category_is_added_from_the_library() {
+    let mut rt = open("library");
+    press(&mut rt, "category-new");
+    rt.update(|s, _| s.naming.as_mut().unwrap().name = rune::TextEdit::new("Night reads"));
+    settle(&mut rt);
+    press(&mut rt, "category-save");
+    assert!(rt.state.naming.is_none());
+    assert_eq!(rt.state.shelf, Some(crate::store::Shelf::Own(1)));
+    press(&mut rt, "category-edit");
+    press(&mut rt, "category-delete");
+    press(&mut rt, "confirm-yes");
+    assert!(rt.state.settings.categories.is_empty());
+}

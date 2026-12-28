@@ -21,9 +21,10 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
 - **Browse.** One search asks all your pinned sources at once. Each source also has its own lists,
   orders, genres and settings, such as another address when a site has moved. A pasted link to a
   series opens it.
-- **Library and Home.** Shelves, sorting, and what is new since you last read. Home continues where
+- **Library and Home.** Shelves, your own categories, sorting, and what is new since you last read. Home continues where
   you stopped.
-- **Reader.** A strip to scroll for webtoons, or pages turning right to left or left to right. Zoom,
+- **Reader.** A strip to scroll for webtoons, with or without gaps, or one or two pages at a time,
+  turning right to left, left to right or downwards. Zoom,
   full screen, the next chapters fetched ahead, and your place kept to the page.
 - **Downloads.** The next few unread chapters, all of them, or a range such as `20-25, 30-`. The queue
   can be paused, reordered and retried, and goes on after a restart.
@@ -31,6 +32,10 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
 - **Find on other sources.** Looks for a series on every source in your languages, says which are ahead
   and which have gaps, and switches to one with your place and read chapters kept. It also shows
   similar series and the anime made from it.
+- **Catch up with your phone.** A backup of Futon or Kotatsu brings over what you read there: the later
+  place counts, and nothing read here is lost.
+- **Backup.** Every day by itself, into a folder you pick, and put back from Settings. Downloads and
+  plugins are not in it.
 - **Music while you read.** Playlists of the songs on your computer, for manga, manhwa, manhua,
   comics, or only the series you pick. They start with a chapter, stop when it is closed, and go on
   where they were. Small floating controls stay on every screen, and fold into a button. Each has its own volume, bass, middle and treble, and blend between songs. Songs are measured
@@ -103,6 +108,7 @@ other plugin is a program that runs with your rights, and the app asks before it
 | `src/app.rs`, `library.rs`, `browse.rs`, `anime.rs`, `reader.rs` | The app's state and what can be done with it |
 | `src/ui/` | The screens |
 | `src/download.rs`, `reader_loader.rs`, `fetch.rs` | The queue, the pages of the open chapter, and getting a page |
+| `src/backup.rs`, `import.rs` | Backups, and taking over those of Futon and Kotatsu |
 | `src/music.rs`, `audio.rs` | Playlists and what plays when; decoding, levelling and mixing |
 | `src/store.rs`, `cache.rs` | What is remembered, and the images on disk |
 | `src/migrate.rs` | Brings over what the first version of the app kept |

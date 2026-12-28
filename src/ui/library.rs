@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use rune::{Cx, El, col, row};
-use rune_kit::{Kit, Select};
+use rune_kit::{ButtonVariant, Dialog, Kit, Select};
 
 use super::{EDGE, chip, empty, field, grid, header, home, icons, primary, room};
 use crate::app::{Screen, State};
+use crate::categories::Naming;
 use crate::library::count;
 use crate::settings::LibrarySort;
 use crate::store::Shelf;
@@ -51,15 +52,32 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
         .build(k, layer);
     let all = chip(k, "shelf-all".into(), format!("All {kept}"), s.shelf.is_none())
         .on_press(|s: &mut State| s.shelf = None);
-    let shelves = Shelf::ALL.iter().filter_map(|shelf| {
-        let n = s.records.values().filter(|r| r.in_library && r.shelf == *shelf).count();
-        let on = s.shelf == Some(*shelf);
-        (n > 0 || on).then(|| {
-            chip(k, format!("shelf-{shelf:?}"), format!("{} {n}", shelf.label()), on)
-                .on_press(move |s: &mut State| s.shelf = Some(*shelf))
-        })
+    let shelves = s.shelves().into_iter().map(|shelf| {
+        let n = s.records.values().filter(|r| r.in_library && r.shelf == shelf).count();
+        chip(k, format!("shelf-{shelf:?}"), format!("{} {n}", s.shelf_label(shelf)), s.shelf == Some(shelf))
+            .on_press(move |s: &mut State| s.shelf = Some(shelf))
     });
-    let shelves: Vec<El> = shelves.collect();
+    let mut shelves: Vec<El> = shelves.collect();
+    if let Some(Shelf::Own(id)) = s.shelf {
+        shelves.push(
+            rune_kit::Button::new("Rename or delete")
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.name_category(Some(id), None);
+                    tx.focus("category-name", true);
+                })
+                .build(k)
+                .key("category-edit"),
+        );
+    }
+    shelves.push(
+        super::button("New category", &icons::PLUS)
+            .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                s.name_category(None, None);
+                tx.focus("category-name", true);
+            })
+            .build(k)
+            .key("category-new"),
+    );
     page = page.child(
         row()
             .w_full()
@@ -84,7 +102,12 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
     );
     let ids: Rc<Vec<i64>> = Rc::new(s.shelf_view().iter().map(|r| r.manga.id).collect());
     if ids.is_empty() {
-        return page.child(empty(k, &icons::SEARCH, "Nothing here", "No series matches that.", None));
+        let body = if s.library_query.text.trim().is_empty() {
+            "Put series here from the menu under their cover."
+        } else {
+            "No series matches that."
+        };
+        return page.child(empty(k, &icons::SEARCH, "Nothing here", body, None));
     }
     let kit = k.clone();
     let shown = Rc::clone(&ids);
@@ -96,4 +119,51 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
         move |s, i, width| Some(home::series_card(s, &kit, width, "library", s.record(*shown.get(i)?)?)),
         |_| {},
     ))
+}
+
+/// The small window to name a category in.
+pub fn naming(k: &Kit, naming: &Naming, layer: &mut Vec<El>) {
+    let name = rune_kit::TextInput::new(&naming.name)
+        .large()
+        .width(None)
+        .label("Name of the category")
+        .placeholder("Name")
+        .on_edit(|s: &mut State| match &mut s.naming {
+            Some(naming) => &mut naming.name,
+            // The field goes away with the window, so this is never typed into.
+            None => &mut s.library_query,
+        })
+        .on_submit(|s: &mut State, _: &mut rune::Tx| s.category_named())
+        .build(k)
+        .key("category-name");
+    let mut buttons = row().w_full().gap(8.0).items_center();
+    if let Some(id) = naming.category {
+        buttons = buttons.child(
+            rune_kit::Button::new("Delete")
+                .variant(ButtonVariant::Danger)
+                .on_press(move |s: &mut State| s.ask_delete_category(id))
+                .build(k)
+                .key("category-delete"),
+        );
+    }
+    let save = primary(if naming.category.is_some() { "Rename" } else { "Add" })
+        .disabled(naming.name.text.trim().is_empty())
+        .on_press(State::category_named)
+        .build(k)
+        .key("category-save");
+    let title = if naming.category.is_some() { "Category" } else { "New category" };
+    Dialog::new("category", title)
+        .open(true)
+        .fit()
+        .on_close(|s: &mut State| s.naming = None)
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .gap(16.0)
+                .child(name)
+                .child(buttons.child(rune::el().grow(1.0)).child(save)),
+        )
+        .build(k, layer);
 }
