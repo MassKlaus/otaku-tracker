@@ -77,6 +77,7 @@ impl State {
     fn auto_step(&mut self, clock: f64) -> bool {
         let speed = SPEEDS[self.auto_speed() - 1];
         let (strip, pairs) = (self.mode().is_strip(), self.mode().is_pairs());
+        let reach = self.strip_reach();
         let asking = self.confirm.is_some() || self.noting.is_some();
         let Some(auto) = &mut self.auto else { return false };
         // After the window was hidden it goes on from where it was, not from where it would be.
@@ -99,13 +100,13 @@ impl State {
         }
         let far = speed * dt as f32;
         if strip {
-            let (width, max) = (self.strip_width.get(), self.strip_max.get());
+            let width = self.strip_width.get();
             let offset = reading.strip_offset(width);
-            // The chapter's end is where it waits: going on is up to the reader.
-            if far <= 0.0 || offset >= max || !reading.is_drawn(width, self.strip_height.get()) {
+            // It goes on into the next chapter, and waits at the end while that isn't there.
+            if far <= 0.0 || offset >= reach || !reading.is_drawn(width, self.strip_height.get()) {
                 return false;
             }
-            self.scroll_to((offset + far).min(max));
+            self.scroll_to((offset + far).min(reach));
             return true;
         }
         let (first, last) = reading.spread(pairs);
@@ -187,8 +188,15 @@ mod tests {
         draw(&s, 1);
         run(&mut s, 13.0, 30.0);
         assert!((offset(&s) - 5520.0).abs() < 1.0);
-        assert_eq!(s.reading.as_ref().unwrap().chapter.id, 2, "the next chapter is up to the reader");
+        assert_eq!(s.reading.as_ref().unwrap().chapter.id, 2, "the next chapter isn't there yet");
         assert!(s.record(1).unwrap().is_read(2));
+        crate::reader::tests::list_next(&mut s, &[(800, 3000)]);
+        run(&mut s, 43.0, 5.0);
+        assert_eq!(s.reading.as_ref().unwrap().chapter.id, 2, "it waits for its pages");
+        let next = s.reading.as_ref().unwrap().below().unwrap();
+        fill_tiles(&next.pixels[0], 800, 3000, &vec![0; 800 * 3000 * 4]);
+        run(&mut s, 48.0, 5.0);
+        assert_eq!(s.reading.as_ref().unwrap().chapter.id, 3, "it goes on by itself");
     }
 
     #[test]

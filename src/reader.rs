@@ -37,6 +37,12 @@ const STRIP_WIDTH: f32 = 800.0;
 const AHEAD_BYTES: u64 = 320 << 20;
 const BEHIND_BYTES: u64 = 120 << 20;
 const AHEAD_PAGES: usize = 10;
+/// The same for the chapter after the open one, while it waits below it.
+const WAITING_BYTES: u64 = 96 << 20;
+
+/// The next chapter is fetched once this few pages are left, or this few screens of a strip.
+const PAGES_LEFT: usize = 5;
+const SCREENS_LEFT: f32 = 6.0;
 
 /// A page's picture, cut into tiles small enough for any graphics card. Some sites serve a whole
 /// chapter as one image 20,000 pixels tall.
@@ -116,7 +122,18 @@ pub struct Reading {
     turning: f32,
     turned: u64,
     saved: Option<(usize, f32, bool)>,
-    prepared_next: bool,
+    /// The chapter that was scrolled out of into this one, and the one that is ready to go on to.
+    /// In a strip they are drawn above and below this one, so scrolling never stops between them.
+    pub before: Option<Box<Reading>>,
+    pub after: Option<Box<Reading>>,
+    /// It isn't the open chapter yet, but waits below it.
+    waiting: bool,
+    /// The strip this chapter is part of, and how far down that strip it begins. Chapters that are
+    /// scrolled through share one, so what moves on screen goes on moving from one to the next.
+    pub run: u64,
+    pub base: f32,
+    /// How wide the pictures of the strip are, for showing them at their own size.
+    pub native_width: Cell<u32>,
     /// It was opened to look at a bookmark, so the series is still read to where it was.
     pub visiting: bool,
     cancel: Arc<AtomicBool>,
@@ -151,7 +168,12 @@ impl Reading {
             turning: 0.0,
             turned: 0,
             saved: None,
-            prepared_next: false,
+            before: None,
+            after: None,
+            waiting: false,
+            run: session,
+            base: 0.0,
+            native_width: Cell::new(0),
             visiting: false,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -177,7 +199,8 @@ impl Reading {
         let page = self.page.get().min(last);
         let (mut from, mut to) = (page, page);
         let mut bytes = 0;
-        while to < last && to < page + AHEAD_PAGES && (to == page || bytes < AHEAD_BYTES) {
+        let most = if self.waiting { WAITING_BYTES } else { AHEAD_BYTES };
+        while to < last && to < page + AHEAD_PAGES && (to == page || bytes < most) {
             to += 1;
             bytes += self.bytes(to);
         }
@@ -233,7 +256,25 @@ impl Reading {
         let above: f32 = self.sizes[..page].iter().map(|s| display_height(s, width)).sum();
         let (w, h) = self.size(page);
         let gap = self.gap.get();
-        above + gap * page as f32 + (native * width / w as f32).clamp(0.0, width * h as f32 / w as f32 + gap)
+        // Past the last page is the chapter's end, which is scrolled through as well.
+        let end = if page + 1 >= self.count() { STRIP_END } else { 0.0 };
+        let most = width * h as f32 / w as f32 + gap + end;
+        above + gap * page as f32 + (native * width / w as f32).clamp(0.0, most)
+    }
+
+    /// How long the chapter is in a strip `width` points wide, with its end.
+    pub fn strip_length(&self, width: f32) -> f32 {
+        let pages: f32 = self.sizes.iter().map(|size| display_height(size, width) + self.gap.get()).sum();
+        pages + STRIP_END
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self.opening, Opening::Ready) && self.count() > 0
+    }
+
+    /// The chapter below this one, once its pages are known.
+    pub fn below(&self) -> Option<&Reading> {
+        self.after.as_deref().filter(|after| after.is_ready())
     }
 
     /// Whether a page is drawn, or won't be.
@@ -245,9 +286,15 @@ impl Reading {
     pub fn is_drawn(&self, width: f32, height: f32) -> bool {
         let bottom = self.strip_offset(width) + height;
         let first = self.page.get().min(self.count().saturating_sub(1));
-        (first..self.count())
+        let own = (first..self.count())
             .take_while(|page| *page == first || self.offset_at(*page, 0.0, width) < bottom)
-            .all(|page| self.is_settled(page))
+            .all(|page| self.is_settled(page));
+        let left = bottom - self.strip_length(width);
+        own && self.below().is_none_or(|below| {
+            (0..below.count())
+                .take_while(|page| below.offset_at(*page, 0.0, width) < left)
+                .all(|page| below.is_settled(page))
+        })
     }
 
     /// Puts the top of the screen `offset` points down the strip.
@@ -255,10 +302,12 @@ impl Reading {
         let mut y = 0.0;
         for (page, size) in self.sizes.iter().enumerate() {
             let height = display_height(size, width) + self.gap.get();
-            if offset < y + height || page + 1 == self.count() {
+            let last = page + 1 == self.count();
+            if offset < y + height || last {
                 let (w, _) = size_or_guess(Some(size));
+                let most = if last { height + STRIP_END } else { height };
                 self.page.set(page);
-                self.native.set((offset - y).clamp(0.0, height) * w as f32 / width);
+                self.native.set((offset - y).clamp(0.0, most) * w as f32 / width);
                 return;
             }
             y += height;
@@ -355,18 +404,45 @@ impl State {
     }
 
     pub fn open_chapter(&mut self, series: i64, chapter: i64, start: Start) {
-        let Some(record) = self.records.get(&series) else { return };
-        let Some(chapter) = record.manga.chapter(chapter).cloned() else { return };
-        let wanted = Wanted::new(&record.manga, &chapter);
-        let ahead = self.chapters_ahead(series, chapter.id);
-        let session = self.next_id();
-        let reading = Reading::new(session, series, chapter, wanted.key.clone(), start);
-        let cancel = Arc::clone(&reading.cancel);
-        debug::event("chapter_open", serde_json::json!({"key": wanted.key, "session": session}));
+        let Some(reading) = self.begin_chapter(series, chapter, start) else { return };
+        if let Some(before) = self.reading.take().and_then(|mut r| r.before.take()) {
+            self.leave_chapter(*before);
+        }
         self.reading = Some(reading);
         self.go(Screen::Reader);
         self.play_for_reading();
         self.find_genres(series);
+        self.fetch_ahead();
+    }
+
+    /// Queues the chapters after the open one, when the settings ask for some.
+    fn fetch_ahead(&mut self) {
+        let Some((series, chapter)) = self.reading.as_ref().map(|r| (r.series, r.chapter.id)) else { return };
+        let ahead = self.chapters_ahead(series, chapter);
+        if !ahead.is_empty() {
+            self.download_quietly(series, &ahead);
+        }
+    }
+
+    /// The open chapter or one beside it, by its session.
+    fn reading_of(&mut self, session: u64) -> Option<&mut Reading> {
+        let open = self.reading.as_mut()?;
+        if open.session == session {
+            return Some(open);
+        }
+        let beside = [open.before.as_deref_mut(), open.after.as_deref_mut()];
+        beside.into_iter().flatten().find(|r| r.session == session)
+    }
+
+    /// Starts getting a chapter. What arrives finds it by its session.
+    fn begin_chapter(&mut self, series: i64, chapter: i64, start: Start) -> Option<Reading> {
+        let record = self.records.get(&series)?;
+        let chapter = record.manga.chapter(chapter).cloned()?;
+        let wanted = Wanted::new(&record.manga, &chapter);
+        let session = self.next_id();
+        let reading = Reading::new(session, series, chapter, wanted.key.clone(), start);
+        let cancel = Arc::clone(&reading.cancel);
+        debug::event("chapter_open", serde_json::json!({"key": wanted.key, "session": session}));
         let (days, retries) = (self.settings.read_cache_days, self.settings.retries);
         self.task(
             move |bridge| {
@@ -384,28 +460,23 @@ impl State {
                 }
             },
             move |s, answer| {
-                if s.reading.as_ref().is_none_or(|r| r.session != session) {
-                    return;
-                }
                 match answer {
-                    Ok((source, pages)) => s.chapter_listed(source, &pages),
+                    Ok((source, pages)) => s.chapter_listed(session, source, &pages),
                     Err(e) => {
-                        if let Some(reading) = &mut s.reading {
+                        if let Some(reading) = s.reading_of(session) {
                             reading.opening = Opening::Failed(e);
                         }
                     }
                 }
             },
         );
-        if !ahead.is_empty() {
-            self.download_quietly(series, &ahead);
-        }
+        Some(reading)
     }
 
-    /// The pages of the open chapter are known, and start arriving.
-    pub fn chapter_listed(&mut self, source: Option<Pages>, pages: &[ChapterPage]) {
+    /// The pages of a chapter are known, and start arriving.
+    pub fn chapter_listed(&mut self, session: u64, source: Option<Pages>, pages: &[ChapterPage]) {
         let handle = self.handle.clone();
-        let Some(reading) = &mut self.reading else { return };
+        let Some(reading) = self.reading_of(session) else { return };
         reading.sizes = pages.iter().map(|p| (p.w, p.h)).collect();
         reading.pixels = pages.iter().map(|p| PagePixels::new(p.h)).collect();
         reading.failed.clear();
@@ -425,12 +496,14 @@ impl State {
         let spec = LoaderSpec { session: reading.session, key: reading.key.clone(), pages: source };
         reading.loader = handle.map(|handle| ReaderLoader::start(spec, Some(handle)));
         reading.ask();
-        self.record_place();
+        if !reading.waiting {
+            self.record_place();
+        }
     }
 
     /// A page is decoded and in its tiles.
-    pub fn page_loaded(&mut self, page: usize, w: u32, h: u32) {
-        let Some(reading) = &mut self.reading else { return };
+    pub fn page_loaded(&mut self, session: u64, page: usize, w: u32, h: u32) {
+        let Some(reading) = self.reading_of(session) else { return };
         if page >= reading.count() {
             return;
         }
@@ -445,15 +518,15 @@ impl State {
         reading.ask();
     }
 
-    pub fn page_failed(&mut self, page: usize, error: String) {
+    pub fn page_failed(&mut self, session: u64, page: usize, error: String) {
         debug::event("page_failed", serde_json::json!({"page": page, "error": error}));
-        if let Some(reading) = &mut self.reading {
+        if let Some(reading) = self.reading_of(session) {
             reading.failed.insert(page, error);
         }
     }
 
-    pub fn retry_page(&mut self, page: usize) {
-        let Some(reading) = self.reading.as_mut().filter(|r| page < r.count()) else { return };
+    pub fn retry_page(&mut self, session: u64, page: usize) {
+        let Some(reading) = self.reading_of(session).filter(|r| page < r.count()) else { return };
         reading.failed.remove(&page);
         if let Some(loader) = &reading.loader {
             loader.retry(page, reading.pixels[page].clone());
@@ -464,7 +537,10 @@ impl State {
     /// couldn't be opened.
     pub fn reload_chapter(&mut self) {
         let mode = self.mode();
-        let Some(reading) = self.reading.take() else { return };
+        let Some(mut reading) = self.reading.take() else { return };
+        if let Some(before) = reading.before.take() {
+            self.leave_chapter(*before);
+        }
         let start = match reading.opening {
             Opening::Ready if mode.is_strip() => {
                 Start::Page(reading.page.get(), reading.within())
@@ -489,7 +565,12 @@ impl State {
         // What is done until the next chapter is opened isn't reading.
         self.active_at = 0;
         self.save_log();
-        let series = self.reading.take().map(|r| r.series);
+        let series = self.reading.take().map(|mut r| {
+            if let Some(before) = r.before.take() {
+                self.leave_chapter(*before);
+            }
+            r.series
+        });
         // The series' own page is what is behind a chapter, wherever it was opened from.
         self.screen = self.trail.pop().unwrap_or(Screen::Home);
         if let Some(id) = series {
@@ -505,6 +586,7 @@ impl State {
         if !matches!(reading.opening, Opening::Ready) || reading.count() == 0 {
             return;
         }
+        self.prepare_next();
         let now = now_ms();
         self.note_reading(now);
         let Some(reading) = &mut self.reading else { return };
@@ -527,7 +609,6 @@ impl State {
         reading.saved = Some(place);
         let (series, chapter) = (reading.series, reading.chapter.clone());
         let pages = reading.count();
-        let prepare = page + 3 >= pages && !std::mem::replace(&mut reading.prepared_next, page + 3 >= pages);
         let Some(record) = self.records.get_mut(&series) else { return };
         // Looking back at a chapter that was read doesn't undo having read it.
         let was_done = record.last.as_ref().is_some_and(|p| p.chapter == chapter.id && p.done);
@@ -547,41 +628,98 @@ impl State {
         }
         self.save_record(series);
         self.save_log();
-        if prepare {
-            self.prepare_next();
+    }
+
+    /// Gets the next chapter once the end of this one is near, so it is there to go on to.
+    fn prepare_next(&mut self) {
+        let strip = self.mode().is_strip();
+        let Some(reading) = &self.reading else { return };
+        if reading.after.is_some() {
+            return;
+        }
+        let few = reading.page.get() + PAGES_LEFT >= reading.count();
+        let width = self.strip_width.get();
+        let left = || reading.strip_length(width) - reading.strip_offset(width);
+        if !few && !(strip && left() < (SCREENS_LEFT + 1.0) * self.strip_height.get()) {
+            return;
+        }
+        let series = reading.series;
+        let Some(next) = self.neighbour(1) else { return };
+        let Some(mut after) = self.begin_chapter(series, next.id, Start::Page(0, 0.0)) else { return };
+        after.waiting = true;
+        if let Some(reading) = &mut self.reading {
+            after.gap.set(reading.gap.get());
+            reading.after = Some(Box::new(after));
         }
     }
 
-    /// Gets the first pages of the next chapter, so it opens at once.
-    fn prepare_next(&mut self) {
-        let Some(reading) = &self.reading else { return };
-        let Some(next) = self.neighbour(1) else { return };
-        let Some(record) = self.record(reading.series) else { return };
-        let (wanted, cancel) = (Wanted::new(&record.manga, &next), Arc::clone(&reading.cancel));
-        let days = self.settings.read_cache_days;
-        self.task(
-            move |bridge| {
-                if cache::load_complete(&wanted.key, days).is_some() {
-                    return;
-                }
-                let Ok((source, pages)) = Pages::list(bridge, wanted, 1, Some(&cancel)) else { return };
-                for page in 0..pages.len().min(3) {
-                    let file = cache::page_file(page);
-                    if cache::read_page(&source.wanted.key, &file).is_none() {
-                        let Ok((w, h)) = source.fetch(page, &cancel) else { return };
-                        cache::note_page_size(&source.wanted.key, page, w, h);
-                    }
-                }
-            },
-            |_, ()| {},
-        );
+    /// Deletes a chapter that is behind the reader now, when the settings say so.
+    fn leave_chapter(&mut self, left: Reading) {
+        let was_read = self.record(left.series).is_some_and(|r| r.is_read(left.chapter.id));
+        if was_read && self.settings.auto_delete_read {
+            let key = left.key.clone();
+            self.task(move |_| cache::forget_chapter(&key), |s, ()| s.rescan_cache());
+        }
+    }
+
+    /// Scrolls out of the open chapter into the one below it.
+    fn flow_on(&mut self) {
+        let width = self.strip_width.get();
+        if let Some(reading) = &self.reading {
+            // It was scrolled through to its very end.
+            reading.place_at(f32::MAX, width);
+            reading.at_end.set(true);
+        }
+        self.record_place();
+        let Some(mut old) = self.reading.take() else { return };
+        let Some(mut next) = old.after.take() else {
+            self.reading = Some(old);
+            return;
+        };
+        let left = old.before.take();
+        next.waiting = false;
+        next.run = old.run;
+        next.base = old.base + old.strip_length(width);
+        next.native_width.set(old.native_width.get());
+        next.asked_around.set(usize::MAX);
+        old.saved = None;
+        next.before = Some(Box::new(old));
+        debug::event("chapter_flow", serde_json::json!({"key": next.key, "session": next.session}));
+        self.reading = Some(*next);
+        if let Some(left) = left {
+            self.leave_chapter(*left);
+        }
+        self.fetch_ahead();
+    }
+
+    /// Scrolls back up into the chapter above the open one.
+    fn flow_back(&mut self) {
+        let width = self.strip_width.get();
+        let Some(mut old) = self.reading.take() else { return };
+        let Some(mut above) = old.before.take() else {
+            self.reading = Some(old);
+            return;
+        };
+        above.base = old.base - above.strip_length(width);
+        above.native_width.set(old.native_width.get());
+        above.asked_around.set(usize::MAX);
+        old.after = None;
+        old.waiting = true;
+        old.saved = None;
+        old.page.set(0);
+        old.native.set(0.0);
+        above.after = Some(Box::new(old));
+        self.reading = Some(*above);
     }
 
     // --- moving --------------------------------------------------------------------------------
 
     /// The chapter before (-1) or after (1) the open one.
     pub fn neighbour(&self, by: isize) -> Option<Chapter> {
-        let reading = self.reading.as_ref()?;
+        self.neighbour_of(self.reading.as_ref()?, by)
+    }
+
+    pub fn neighbour_of(&self, reading: &Reading, by: isize) -> Option<Chapter> {
         let record = self.record(reading.series)?;
         // The open chapter may be of another translation than the one that is chosen.
         let list = record.manga.chapters.iter().filter(|c| c.branch == reading.chapter.branch);
@@ -596,11 +734,24 @@ impl State {
             return;
         };
         self.record_place();
-        let Some(reading) = &self.reading else { return };
-        let (series, key) = (reading.series, reading.key.clone());
-        let was_read = self.record(series).is_some_and(|r| r.is_read(reading.chapter.id));
-        if by > 0 && was_read && self.settings.auto_delete_read {
-            self.task(move |_| cache::forget_chapter(&key), |s, ()| s.rescan_cache());
+        let Some(series) = self.reading.as_ref().map(|r| r.series) else { return };
+        if by > 0 {
+            let waits = |r: &Reading| r.chapter.id == next.id && !matches!(r.opening, Opening::Failed(_));
+            let Some(mut old) = self.reading.take() else { return };
+            let ready = old.after.take().filter(|r| waits(r));
+            if let Some(before) = old.before.take() {
+                self.leave_chapter(*before);
+            }
+            self.leave_chapter(old);
+            if let Some(mut ready) = ready {
+                ready.waiting = false;
+                ready.asked_around.set(usize::MAX);
+                self.reading = Some(*ready);
+                self.play_for_reading();
+                self.fetch_ahead();
+                self.record_place();
+                return;
+            }
         }
         let start = if by < 0 && !self.mode().is_strip() {
             Start::LastPage
@@ -647,9 +798,10 @@ impl State {
 
     /// Moves the strip by some points.
     pub fn scroll_by(&mut self, dy: f32) {
-        let (width, max) = (self.strip_width.get(), self.strip_max.get());
+        let width = self.strip_width.get();
         let Some(reading) = self.reading.as_ref().filter(|r| r.count() > 0) else { return };
-        let to = (reading.strip_offset(width) + dy).clamp(0.0, max);
+        let least = reading.before.as_ref().map_or(0.0, |above| -above.strip_length(width));
+        let to = (reading.strip_offset(width) + dy).clamp(least, self.strip_reach().max(least));
         self.scroll_to(to);
         self.reader_bars = false;
         self.hold_auto();
@@ -660,8 +812,36 @@ impl State {
         self.scroll_to(share.clamp(0.0, 1.0) * self.strip_max.get());
     }
 
+    /// How far down the strip goes: to the end of the open chapter, or on into the next one once
+    /// that is there.
+    pub fn strip_reach(&self) -> f32 {
+        let max = self.strip_max.get();
+        let Some(reading) = &self.reading else { return max };
+        let (width, height) = (self.strip_width.get(), self.strip_height.get());
+        reading.below().map_or(max, |below| {
+            reading.strip_length(width) + (below.strip_length(width) - height).max(0.0)
+        })
+    }
+
+    /// Puts the top of the screen `offset` points down the open chapter. Past its end that is in
+    /// the next chapter, and above its start in the one before, which is then the open one.
     pub fn scroll_to(&mut self, offset: f32) {
+        let (width, height) = (self.strip_width.get(), self.strip_height.get());
         let Some(reading) = self.reading.as_ref().filter(|r| r.count() > 0) else { return };
+        let length = reading.strip_length(width);
+        let mut offset = offset;
+        if offset >= length && reading.below().is_some() {
+            offset -= length;
+            self.flow_on();
+        } else if let Some(above) = reading.before.as_ref().filter(|_| offset < 0.0) {
+            offset += above.strip_length(width);
+            self.flow_back();
+        }
+        let Some(reading) = &self.reading else { return };
+        // The view works this out as well, but the open chapter may just have become another.
+        if reading.before.is_some() || reading.after.is_some() {
+            self.strip_max.set((reading.strip_length(width) - height).max(0.0));
+        }
         reading.place_at(offset, self.strip_width.get());
         reading.note_end(offset, self.strip_max.get());
         reading.ask_around();
@@ -704,6 +884,10 @@ impl State {
             reading.page.set(reading.page.get().min(last));
             reading.pan = [0.0; 2];
             reading.at_end.set(false);
+        }
+        // What is above only means something in a strip that was scrolled there.
+        if let Some(before) = self.reading.as_mut().and_then(|r| r.before.take()) {
+            self.leave_chapter(*before);
         }
         // A series keeps the layout it was given; the settings hold the one for new series.
         let series = self.reading.as_ref().map(|r| r.series);
@@ -784,7 +968,91 @@ pub mod tests {
             .enumerate()
             .map(|(i, (w, h))| ChapterPage { file: cache::page_file(i), w: *w, h: *h })
             .collect();
-        s.chapter_listed(None, &pages);
+        let session = s.reading.as_ref().unwrap().session;
+        s.chapter_listed(session, None, &pages);
+    }
+
+    fn loaded(s: &mut State, page: usize, w: u32, h: u32) {
+        let session = s.reading.as_ref().unwrap().session;
+        s.page_loaded(session, page, w, h);
+    }
+
+    /// The pages of the chapter that waits below the open one are known.
+    pub fn list_next(s: &mut State, sizes: &[(u32, u32)]) {
+        let session = s.reading.as_ref().unwrap().after.as_ref().expect("the next one is on its way").session;
+        let page = |(i, (w, h)): (usize, &(u32, u32))| ChapterPage { file: cache::page_file(i), w: *w, h: *h };
+        let pages: Vec<ChapterPage> = sizes.iter().enumerate().map(page).collect();
+        s.chapter_listed(session, None, &pages);
+    }
+
+    /// The open chapter, and how far down it the screen is.
+    fn at(s: &State) -> (i64, f32) {
+        let reading = s.reading.as_ref().unwrap();
+        (reading.chapter.id, reading.strip_offset(s.strip_width.get()))
+    }
+
+    #[test]
+    fn a_strip_goes_on_into_the_next_chapter_and_back() {
+        let mut s = reading(&[(800, 1000); 20], ReadMode::Webtoon);
+        s.strip_width.set(800.0);
+        s.strip_height.set(700.0);
+        s.strip_max.set(19_520.0);
+        s.scroll_by(5000.0);
+        assert!(s.reading.as_ref().unwrap().after.is_none(), "the end is far off");
+        s.scroll_by(10_500.0);
+        assert!(s.reading.as_ref().unwrap().after.is_some(), "it is fetched before the end");
+        s.scroll_by(9000.0);
+        assert_eq!(at(&s), (2, 19_520.0), "it stops while the next isn't there");
+        assert_eq!(s.record(1).unwrap().last.as_ref().unwrap().chapter, 2);
+        list_next(&mut s, &[(800, 1000); 20]);
+        assert_eq!(at(&s), (2, 19_520.0));
+        s.scroll_by(600.0);
+        assert_eq!(at(&s), (2, 20_120.0), "the end is scrolled through");
+        s.scroll_by(200.0);
+        assert_eq!(at(&s), (3, 100.0));
+        let open = s.reading.as_ref().unwrap();
+        assert_eq!((open.base, open.before.as_ref().unwrap().chapter.id), (20_220.0, 2));
+        let record = s.record(1).unwrap();
+        assert!(record.is_read(2) && !record.is_read(3));
+        assert_eq!(record.resume(), Some((3, 0)));
+        s.scroll_by(-300.0);
+        assert_eq!(at(&s), (2, 20_020.0));
+        assert_eq!(s.reading.as_ref().unwrap().base, 0.0);
+        s.scroll_by(300.0);
+        assert_eq!(at(&s), (3, 100.0));
+        s.scroll_by(f32::MAX);
+        assert_eq!(at(&s), (3, 19_520.0), "nothing comes after the latest");
+        assert!(s.reading.as_ref().unwrap().after.is_none());
+        s.close_reader();
+        assert!(s.record(1).unwrap().is_read(3));
+    }
+
+    #[test]
+    fn a_page_of_the_waiting_chapter_is_its_own() {
+        let mut s = reading(&[(800, 1000); 2], ReadMode::Webtoon);
+        list_next(&mut s, &[(0, 0); 2]);
+        let next = s.reading.as_ref().unwrap().after.as_ref().unwrap().session;
+        s.page_loaded(next, 0, 800, 3000);
+        s.page_failed(next, 1, "gone".into());
+        let open = s.reading.as_ref().unwrap();
+        assert!(open.sizes[0] == (800, 1000) && open.failed.is_empty());
+        let after = open.after.as_ref().unwrap();
+        assert!(after.sizes[0] == (800, 3000) && after.failed.contains_key(&1));
+        assert_eq!(s.record(1).unwrap().last.as_ref().unwrap().chapter, 2);
+    }
+
+    #[test]
+    fn a_button_opens_the_chapter_that_waits() {
+        for mode in [ReadMode::Webtoon, ReadMode::Manga] {
+            let mut s = reading(&[(800, 1000); 2], mode);
+            list_next(&mut s, &[(800, 1000); 3]);
+            let next = s.reading.as_ref().unwrap().after.as_ref().unwrap().session;
+            s.turn_chapter(1);
+            let open = s.reading.as_ref().unwrap();
+            assert_eq!((open.session, open.count(), open.page.get()), (next, 3, 0));
+            assert!(open.before.is_none() && open.base == 0.0);
+            assert_eq!(s.record(1).unwrap().last.as_ref().unwrap().chapter, 3);
+        }
     }
 
     #[test]
@@ -814,7 +1082,7 @@ pub mod tests {
         s.scroll_by(600.0 + 100.0);
         let reading = s.reading.as_ref().unwrap();
         assert_eq!((reading.page.get(), reading.native.get()), (1, 200.0));
-        s.page_loaded(0, 800, 4000);
+        loaded(&mut s, 0, 800, 4000);
         let reading = s.reading.as_ref().unwrap();
         assert_eq!((reading.page.get(), reading.native.get()), (1, 200.0));
         assert_eq!(reading.strip_offset(400.0), 2100.0);
@@ -875,7 +1143,7 @@ pub mod tests {
         s.close_reader();
         s.continue_reading(1);
         list(&mut s, &[(0, 0)]);
-        s.page_loaded(0, 800, 20_000);
+        loaded(&mut s, 0, 800, 20_000);
         assert_eq!(s.reading.as_ref().unwrap().native.get().round(), 8000.0);
     }
 

@@ -181,6 +181,25 @@ fn the_end_of_a_strip_leads_to_the_next_chapter() {
 }
 
 #[test]
+fn a_wheel_goes_on_into_the_next_chapter_and_back() {
+    let mut rt = open("reader-flow");
+    let chapter = |rt: &Runtime<State>| rt.state.reading.as_ref().unwrap().chapter.number;
+    assert_eq!(chapter(&rt), 15.0);
+    for _ in 0..12 {
+        wheel(&mut rt, -100.0);
+    }
+    assert_eq!(chapter(&rt), 16.0);
+    let down = offset(&rt);
+    assert!((1.0..1200.0).contains(&down), "it is at {down}");
+    wheel(&mut rt, -100.0);
+    assert!((offset(&rt) - down - 100.0).abs() < 1.0);
+    for _ in 0..13 {
+        wheel(&mut rt, 100.0);
+    }
+    assert_eq!(chapter(&rt), 15.0);
+}
+
+#[test]
 fn pages_turn_the_way_the_book_is_read() {
     let mut rt = open("reader-manga");
     assert_eq!(page(&rt), 2);

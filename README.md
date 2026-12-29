@@ -24,8 +24,8 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
   everything you read as covers, last read first, each going on where you stopped.
 - **Reader.** A strip to scroll for webtoons, with or without gaps, or one or two pages at a time,
   turning right to left, left to right or downwards. Zoom,
-  full screen, the next chapters fetched ahead, and your place kept to the page. Auto-scroll moves
-  through a chapter at one of nine speeds, and stops at its end.
+  full screen, the next chapters fetched ahead, and your place kept to the page. A strip runs on from one
+  chapter into the next without stopping. Auto-scroll moves along it at one of nine speeds.
 - **Downloads.** The next few unread chapters, all of them, or a range such as `20-25, 30-`. The queue
   can be paused, reordered and retried, and goes on after a restart.
 - **History.** What you read, day by day. Bookmarks keep the pages you love, with a picture and a note.

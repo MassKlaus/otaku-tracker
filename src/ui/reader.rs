@@ -318,6 +318,7 @@ fn picture(pixels: &PagePixels, size: (u32, u32), width: f32) -> El {
 
 /// What stands in for a page that isn't there: that it is coming, or why it isn't.
 fn stand_in(k: &Kit, reading: &Reading, page: usize) -> El {
+    let session = reading.session;
     let number = words(format!("{}", page + 1), 15.0, 650.0, k.c.text_faint);
     match reading.failed.get(&page) {
         None => col().center().gap(12.0).child(Spinner::new().size(20.0).build(k)).child(number),
@@ -330,7 +331,7 @@ fn stand_in(k: &Kit, reading: &Reading, page: usize) -> El {
             .child(quiet(k, error.clone()).wrap().max_w(420.0))
             .child(
                 button("Try again", &icons::RELOAD)
-                    .on_press(move |s: &mut State| s.retry_page(page))
+                    .on_press(move |s: &mut State| s.retry_page(session, page))
                     .build(k)
                     .key(format!("retry-{page}")),
             ),
@@ -361,50 +362,78 @@ fn chapter_end(s: &State, k: &Kit) -> El {
     }
 }
 
+/// What is between two chapters that are scrolled through without stopping.
+fn passage(s: &State, k: &Kit, reading: &Reading) -> El {
+    let card = col().center().gap(8.0).child(quiet(k, format!("End of {}", reading.chapter.label())));
+    match s.neighbour_of(reading, 1) {
+        Some(next) => card.child(words(next.label(), 17.0, 620.0, k.c.text_base)),
+        None => card,
+    }
+}
+
 // --- one long strip ------------------------------------------------------------------------------
 
 fn strip_view(s: &State, cx: &mut Cx<State>, k: &Kit, reading: &Reading, room: [f32; 2]) -> El {
-    let native = reading.sizes.iter().map(|(w, _)| *w).find(|w| *w > 0).unwrap_or(800);
+    // Chapters scrolled through in one go stay as wide as the first of them.
+    if reading.native_width.get() == 0 {
+        reading.native_width.set(reading.sizes.iter().map(|(w, _)| *w).find(|w| *w > 0).unwrap_or(0));
+    }
+    let native = match reading.native_width.get() {
+        0 => 800,
+        native => native,
+    };
     let width = strip_width(s.settings.zoom, room[0], native, cx.env().scale);
     // Moving slowly, a whole point at a time would be seen as steps.
     let scale = cx.env().scale.max(0.5);
     let gap = if s.mode() == ReadMode::Spaced { GAP } else { 0.0 };
-    reading.gap.set(gap);
-    let pages: f32 = reading.sizes.iter().map(|size| display_height(size, width) + gap).sum();
-    let max = (pages + STRIP_END - room[1]).max(0.0);
+    let (above, below) = (reading.before.as_deref(), reading.below());
+    [Some(reading), above, below].into_iter().flatten().for_each(|r| r.gap.set(gap));
+    let length = reading.strip_length(width);
+    let max = (length - room[1]).max(0.0);
     s.strip_width.set(width);
     s.strip_max.set(max);
     s.strip_height.set(room[1]);
-    let offset = reading.strip_offset(width).clamp(0.0, max);
+    let offset = reading.strip_offset(width).clamp(0.0, s.strip_reach());
     reading.note_end(offset, max);
     reading.ask_around();
     // Only what is near the screen is built; a chapter can be hundreds of thousands of points.
     let (from, to) = (offset - room[1], offset + 2.0 * room[1]);
     let left = ((room[0] - width) / 2.0).max(0.0).floor();
-    let mut y = 0.0;
+    let base = reading.base;
     let mut cells = Vec::new();
-    for page in 0..reading.count() {
-        let height = display_height(&reading.sizes[page], width);
-        if y + height >= from && y <= to {
-            let pixels = &reading.pixels[page];
-            let failed = reading.failed.contains_key(&page);
-            let mut cell = el().key(format!("page-{page}")).absolute(left, y).size(width, height);
-            if !pixels.ready() || failed {
-                // On a tall page the notice has to be where the screen is.
-                let top = (offset - y).clamp(0.0, (height - room[1]).max(0.0));
-                let seen = height.min(room[1]);
-                cell = cell.fill(oklch(0.13, 0.0, 0.0)).child(
-                    col().absolute(0.0, top).size(width, seen).center().child(stand_in(k, reading, page)),
-                );
+    // Where each chapter begins, counted from where the open one does.
+    let above = above.map(|r| (r, -r.strip_length(width)));
+    for (reading, start) in [above, Some((reading, 0.0)), below.map(|r| (r, length))].into_iter().flatten() {
+        let mut y = start;
+        for page in 0..reading.count() {
+            let height = display_height(&reading.sizes[page], width);
+            if y + height >= from && y <= to {
+                let pixels = &reading.pixels[page];
+                let failed = reading.failed.contains_key(&page);
+                let key = format!("page-{}-{page}", reading.session);
+                let mut cell = el().key(key).absolute(left, base + y).size(width, height);
+                if !pixels.ready() || failed {
+                    // On a tall page the notice has to be where the screen is.
+                    let top = (offset - y).clamp(0.0, (height - room[1]).max(0.0));
+                    let seen = height.min(room[1]);
+                    cell = cell.fill(oklch(0.13, 0.0, 0.0)).child(
+                        col().absolute(0.0, top).size(width, seen).center().child(stand_in(k, reading, page)),
+                    );
+                }
+                if !failed {
+                    cell = cell.child(picture(pixels, reading.size(page), width).absolute(0.0, 0.0));
+                }
+                cells.push(cell);
             }
-            if !failed {
-                cell = cell.child(picture(pixels, reading.size(page), width).absolute(0.0, 0.0));
-            }
-            cells.push(cell);
+            y += height + gap;
         }
-        y += height + gap;
+        if y + STRIP_END >= from && y <= to {
+            let key = format!("strip-end-{}", reading.session);
+            let card = if start == 0.0 && below.is_none() { chapter_end(s, k) } else { passage(s, k, reading) };
+            cells.push(col().key(key).absolute(0.0, base + y).size(room[0], STRIP_END).center().child(card));
+        }
     }
-    let end = col().key("strip-end").absolute(0.0, y).size(room[0], STRIP_END).center().child(chapter_end(s, k));
+    let below = below.map_or(0.0, |r| r.strip_length(width));
     el().key("strip")
         .w_full()
         .h_full()
@@ -424,13 +453,12 @@ fn strip_view(s: &State, cx: &mut Cx<State>, k: &Kit, reading: &Reading, room: [
         .on_press(|s: &mut State| s.reader_bars = !s.reader_bars)
         .no_focus_ring()
         .child(
-            el().key(format!("strip-{}", reading.session))
+            el().key(format!("strip-{}", reading.run))
                 .absolute(0.0, 0.0)
-                .size(room[0], pages + STRIP_END)
-                .offset(0.0, -(offset * scale).round() / scale)
+                .size(room[0], base + length + below)
+                .offset(0.0, -((base + offset) * scale).round() / scale)
                 .offset_motion(Spring::new(0.2, 0.0))
-                .children(cells)
-                .child(end),
+                .children(cells),
         )
 }
 
@@ -543,9 +571,9 @@ fn pan(s: &mut State, dx: f32, dy: f32, over: [f32; 2]) {
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let strip = s.mode().is_strip();
     let screenful = s.strip_height.get() * 0.85;
-    // In a strip, going on from its end goes to the next chapter.
+    // In a strip, going on from its end goes to the next chapter, or scrolls into it.
     let on = |s: &mut State| {
-        if s.reading.as_ref().is_some_and(|r| r.at_end.get()) {
+        if s.reading.as_ref().is_some_and(|r| r.at_end.get() && r.below().is_none()) {
             s.turn_chapter(1);
         } else {
             s.scroll_by(screenful);

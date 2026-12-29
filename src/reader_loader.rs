@@ -200,12 +200,9 @@ fn worker_loop(shared: Arc<Shared>, spec: Arc<LoaderSpec>, handle: AppHandle<Sta
 
         let session = spec.session;
         handle.update(move |s: &mut State, _: &mut Tx| {
-            if s.reading.as_ref().is_none_or(|r| r.session != session) {
-                return;
-            }
             match (problem, dims) {
-                (None, Some((w, h))) => s.page_loaded(page, w, h),
-                (problem, _) => s.page_failed(page, problem.unwrap_or_default()),
+                (None, Some((w, h))) => s.page_loaded(session, page, w, h),
+                (problem, _) => s.page_failed(session, page, problem.unwrap_or_default()),
             }
         });
     }

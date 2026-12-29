@@ -336,6 +336,11 @@ fn state(s: &State) -> Value {
             "native": r.native.get(),
             "pages": r.count(),
             "at_end": r.at_end.get(),
+            "next": r.after.as_ref().map(|n| json!({
+                "chapter": n.chapter.label(),
+                "pages": n.count(),
+                "decoded": n.pixels.iter().filter(|p| p.ready()).count(),
+            })),
             "decoded": r.pixels.iter().enumerate().filter(|(_, p)| p.ready()).map(|(i, _)| i).collect::<Vec<_>>(),
             "failed": r.failed,
             "strip": [s.strip_width.get(), s.strip_max.get(), s.strip_height.get()],

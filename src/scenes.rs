@@ -94,6 +94,7 @@ pub const ALL: &[Scene] = &[
     }),
     ("reader-manga", |s| reading(s, ReadMode::Manga)),
     ("reader-end", reader_end),
+    ("reader-flow", reader_flow),
     ("reader-trouble", reader_trouble),
 ];
 
@@ -508,7 +509,13 @@ fn reading(s: &mut State, mode: ReadMode) {
     s.open_chapter(1, 10_015, Start::Page(2, 0.0));
     let pages: Vec<ChapterPage> =
         (0..12).map(|i| ChapterPage { file: cache::page_file(i), w: 400, h: 580 }).collect();
-    s.chapter_listed(None, &pages);
+    let session = s.reading.as_ref().map_or(0, |r| r.session);
+    s.chapter_listed(session, None, &pages);
+    draw_pages(s, session);
+}
+
+/// Gives the chapter of a session its pictures.
+fn draw_pages(s: &mut State, session: u64) {
     for page in 0..12 {
         let mut rgba = Vec::with_capacity(400 * 580 * 4);
         for y in 0..580u32 {
@@ -518,10 +525,26 @@ fn reading(s: &mut State, mode: ReadMode) {
                 rgba.extend(if gutter { [245, 245, 245, 255] } else { [shade, shade, shade + 12, 255] });
             }
         }
-        if let Some(reading) = &s.reading {
+        let after = s.reading.as_ref().and_then(|r| r.after.as_deref());
+        if let Some(reading) = s.reading.as_ref().into_iter().chain(after).find(|r| r.session == session) {
             reader::fill_tiles(&reading.pixels[page], 400, 580, &rgba);
         }
-        s.page_loaded(page, 400, 580);
+        s.page_loaded(session, page, 400, 580);
+    }
+}
+
+/// The end of a chapter in a strip, with the next one below it.
+fn reader_flow(s: &mut State) {
+    reading(s, ReadMode::Webtoon);
+    s.go_to_page(11);
+    let Some(session) = s.reading.as_ref().and_then(|r| r.after.as_ref()).map(|r| r.session) else { return };
+    let pages: Vec<ChapterPage> =
+        (0..12).map(|i| ChapterPage { file: cache::page_file(i), w: 400, h: 580 }).collect();
+    s.chapter_listed(session, None, &pages);
+    draw_pages(s, session);
+    s.reader_bars = false;
+    if let Some(reading) = &s.reading {
+        reading.native.set(330.0);
     }
 }
 
