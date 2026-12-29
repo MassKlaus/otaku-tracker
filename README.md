@@ -10,8 +10,6 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
 > (Claude), steered by a person who asked for things and tried them out. Expect rough edges, and read
 > the code before you rely on it.
 
-![Home, with the series you read](demo/home.png)
-
 ## What it does
 
 - **Sources and plugins.** The sites come from the parsers of
