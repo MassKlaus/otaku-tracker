@@ -19,7 +19,7 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
         k,
         "Library",
         if kept > 0 { count(kept, "series") } else { String::new() },
-        row().child(home::check_button(s, k)),
+        row().child(home::check_button(s, k, false)),
     ));
     if kept == 0 {
         return page.child(empty(

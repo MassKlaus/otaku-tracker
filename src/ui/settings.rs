@@ -7,6 +7,7 @@ use super::{EDGE, button, chip, facts, header, icon_button, icons, primary, quie
 use crate::app::{Act, Screen, State};
 use crate::backup::Why;
 use crate::library::count;
+use crate::miruro::AudioMode;
 use crate::settings::{Appearance, Settings};
 use crate::store::ReadMode;
 
@@ -38,6 +39,29 @@ pub fn view(s: &State, k: &Kit) -> El {
             ],
         ))
         .child(group(k, "Music", vec![line(k, "With a chapter", s.follow().about(), super::music::follow(s, k))]))
+        .child(group(
+            k,
+            "Anime",
+            vec![
+                choice(
+                    k,
+                    "Audio",
+                    "Whether episodes play subbed or dubbed by default.",
+                    &["Sub", "Dub"],
+                    [AudioMode::Sub, AudioMode::Dub],
+                    set.anime_mode,
+                    |s| &mut s.anime_mode,
+                ),
+                anime_quality(s, k),
+                switch(
+                    k,
+                    "Auto-skip intros and outros",
+                    "Jump past opening and ending themes automatically when skip times are known.",
+                    set.anime_auto_skip,
+                    |s| &mut s.anime_auto_skip,
+                ),
+            ],
+        ))
         .child(group(
             k,
             "Downloads",
@@ -369,4 +393,19 @@ fn phone(s: &State, k: &Kit) -> El {
     let about = "Takes over what you read in Futon or Kotatsu. The later place counts, and nothing you read here \
                  is lost. Make the backup in the phone app's settings.";
     group(k, "Phone", vec![line(k, "Catch up with your phone", about, choose)])
+}
+
+fn anime_quality(s: &State, k: &Kit) -> El {
+    const OPTIONS: [&str; 5] = ["best", "1080p", "720p", "480p", "360p"];
+    const LABELS: [&str; 5] = ["Best", "1080p", "720p", "480p", "360p"];
+    let now = OPTIONS.iter().position(|q| q.eq_ignore_ascii_case(&s.settings.anime_quality));
+    let control = SegmentedControl::new(&LABELS, now)
+        .label("Stream quality")
+        .fit()
+        .on_pick(|s: &mut State, at: usize, _: &mut Tx| {
+            s.settings.anime_quality = OPTIONS[at].to_string();
+            s.save_settings();
+        })
+        .build(k);
+    line(k, "Stream quality", "Preferred resolution when watching or downloading anime.", control.key("set-anime-quality"))
 }

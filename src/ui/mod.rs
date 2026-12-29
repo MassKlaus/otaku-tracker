@@ -16,6 +16,7 @@ pub mod shell;
 pub mod stats;
 #[cfg(test)]
 mod tests;
+pub mod watch;
 
 use rune::{
     Align, Color, Cx, El, GrowthSpec, Icon, LocalTime, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col,
@@ -27,6 +28,7 @@ use crate::app::State;
 use crate::bridge::Trouble;
 use crate::cache::now_ms;
 use crate::model::Manga;
+use crate::settings::Side;
 
 pub const GAP: f32 = 18.0;
 /// The space between the edge of a screen and what is on it.
@@ -123,6 +125,21 @@ pub fn chip(k: &Kit, key: String, label: String, on: bool) -> El {
         .hover(k.c.hover)
         .press_scale(0.97)
         .child(words(label, 12.5, 520.0, if on { k.c.bg_base } else { k.c.text_muted }))
+}
+
+/// The choice between the manga and the anime side of a screen that has both.
+pub fn sides(k: &Kit, prefix: &str, now: Side, pick: fn(&mut State, Side)) -> El {
+    let tabs = Side::ALL.into_iter().map(|side| {
+        chip(k, format!("{prefix}-tab-{}", side.label()), side.label().to_string(), now == side)
+            .on_press(move |s: &mut State| pick(s, side))
+    });
+    row().px(EDGE).pb(18.0).gap(8.0).children(tabs.collect::<Vec<_>>())
+}
+
+/// Small buttons over the corner of a cover.
+pub fn corner(buttons: Vec<El>) -> El {
+    let plates = buttons.into_iter().map(|b| el().radius(8.0).fill(Color::BLACK.alpha(0.6)).child(b));
+    row().pin(None, Some(6.0), Some(6.0), None).gap(6.0).children(plates.collect::<Vec<_>>())
 }
 
 /// A field to type in, with something to do when Return is pressed.
@@ -280,7 +297,13 @@ pub fn card(s: &State, k: &Kit, width: f32, card: Card) -> El {
 /// A cover for a series found on some source.
 pub fn found(s: &State, k: &Kit, width: f32, prefix: &str, manga: &Manga, about: String) -> El {
     let kept = s.record(manga.id).is_some_and(|r| r.in_library);
-    let open = manga.clone();
+    let (open, keep) = (manga.clone(), manga.clone());
+    let add = (!kept).then(|| {
+        icon_button(&icons::HEART, "Add to your library")
+            .on_press(move |s: &mut State| s.keep_found(keep.clone()))
+            .build(k)
+            .key(format!("{prefix}-add-{}", manga.id))
+    });
     card(
         s,
         k,
@@ -296,6 +319,7 @@ pub fn found(s: &State, k: &Kit, width: f32, prefix: &str, manga: &Manga, about:
         },
     )
     .on_press(move |s: &mut State| s.open_found(open.clone()))
+    .child(corner(add.into_iter().collect()))
 }
 
 /// How much of something is done.

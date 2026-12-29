@@ -5,8 +5,8 @@ use rune_kit::{ButtonVariant, Dialog, Kit, Spinner};
 
 use super::{icons, quiet, style, words};
 use crate::app::{Engine, Screen, State};
-use crate::settings::Appearance;
-use crate::ui;
+use crate::settings::{Appearance, Side};
+use crate::{episodes, ui};
 
 const TABS: [(&str, &str, &Icon, Screen); 8] = [
     ("tab-home", "Home", &icons::HOME, Screen::Home),
@@ -25,11 +25,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Appearance::Dark => true,
         Appearance::Light => false,
     };
-    // Pages are read in the dark, whatever the rest of the app looks like.
-    let k = &ui::kit(dark || s.screen == Screen::Reader);
+    // Pages and anime are viewed in the dark, whatever the rest of the app looks like.
+    let k = &ui::kit(dark || matches!(s.screen, Screen::Reader | Screen::Watch));
     let mut layer: Vec<El> = ui::music::floating(s, k).into_iter().collect();
     let body = if s.screen == Screen::Reader {
         ui::reader::view(s, cx, k)
+    } else if s.screen == Screen::Watch {
+        ui::watch::view(s, cx, k)
     } else {
         let screen = match &s.screen {
             Screen::Home => ui::home::view(s, cx, k),
@@ -47,7 +49,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             Screen::Settings => ui::settings::view(s, k),
             Screen::Series(id) => ui::series::view(s, k, *id, &mut layer),
             Screen::Alternatives(id) => ui::browse::alternatives(s, cx, k, *id),
-            Screen::Reader => el(),
+            Screen::Reader | Screen::Watch => el(),
         };
         row()
             .w_full()
@@ -132,13 +134,14 @@ fn tab_of(s: &State) -> Screen {
 fn navigation(s: &State, k: &Kit) -> El {
     let active = tab_of(s);
     let new: usize = s.with_new().iter().map(|r| r.fresh.len()).sum();
-    let coming = s.queue.active + s.queue.queued;
+    let [fetching, waiting, failed, _] = episodes::tally(&s.anime.jobs);
+    let coming = s.queue.active + s.queue.queued + fetching + waiting;
     let tabs = TABS.iter().enumerate().map(|(n, (key, label, icon, screen))| {
         let on = active == *screen;
         let count = match screen {
             Screen::Library if new > 0 => new.to_string(),
             Screen::Downloads if coming > 0 => coming.to_string(),
-            Screen::Downloads if s.queue.failed > 0 => "!".to_string(),
+            Screen::Downloads if s.queue.failed + failed > 0 => "!".to_string(),
             _ => String::new(),
         };
         let ink = if on { k.c.text_base } else { k.c.text_muted };
@@ -224,6 +227,9 @@ fn doing(s: &State, k: &Kit) -> Vec<El> {
     if let Some((done, all)) = s.checking {
         lines.push(line(format!("New chapters: {done} of {all}")));
     }
+    if s.anime.checking {
+        lines.push(line("Looking for new episodes".to_string()));
+    }
     if let Some((done, all)) = s.bringing {
         lines.push(line(format!("From your phone: {done} of {all}")));
     }
@@ -244,10 +250,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.screen == Screen::Reader {
                 s.close_reader();
             }
+            if s.screen == Screen::Watch {
+                s.close_watch();
+            }
             s.tab(screen.clone());
             return true;
         }
-        if (c == 'k' || c == 'f') && s.screen != Screen::Reader {
+        if (c == 'k' || c == 'f') && !matches!(s.screen, Screen::Reader | Screen::Watch) {
             let field = match s.screen {
                 Screen::Library => "library-search",
                 Screen::Anime => "anime-search",
@@ -267,13 +276,18 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.screen == Screen::Reader && s.confirm.is_none() && s.noting.is_none() {
         return ui::reader::on_key(s, ev, tx);
     }
+    if s.screen == Screen::Watch && s.confirm.is_none() {
+        return ui::watch::on_key(s, ev, tx);
+    }
     match ev.key {
         Key::Escape => s.back(),
         Key::Left if ev.mods.alt => s.back(),
         Key::Function(5) => match s.screen {
             Screen::Series(id) => s.load_series(id),
             Screen::Source(_) => s.refine_feed(|_| {}),
-            Screen::Home | Screen::Library => s.check_for_new(true),
+            Screen::Home if s.settings.home == Side::Anime => s.check_for_episodes(),
+            Screen::Home => s.check_for_new(true, true),
+            Screen::Library => s.check_for_new(true, false),
             _ => return false,
         },
         _ => return false,

@@ -70,6 +70,16 @@ pub struct Title {
 }
 
 impl Title {
+    /// How many episodes are out, going by when this was asked, or `None` when that isn't known.
+    pub fn aired(&self) -> Option<u32> {
+        match self.next {
+            Some((episode, _)) => Some(episode.saturating_sub(1)),
+            None if self.status == "NOT_YET_RELEASED" => Some(0),
+            None if self.status == "FINISHED" && self.count > 0 => Some(self.count),
+            None => None,
+        }
+    }
+
     pub fn kind_label(&self) -> &'static str {
         match (self.format.as_str(), self.country.as_str()) {
             ("TV", _) => "TV",
@@ -126,6 +136,17 @@ pub fn search(medium: Medium, words: &str) -> Result<Vec<Title>, Trouble> {
 pub fn trending(medium: Medium) -> Result<Vec<Title>, Trouble> {
     let q = "query($t:MediaType){Page(perPage:40){media(type:$t,isAdult:false,sort:TRENDING_DESC){$SHORT}}}";
     ask(&query(q), json!({"t": type_name(medium)})).map(|data| page(&data))
+}
+
+/// How titles stand now, with the next episode of the ones that are airing.
+pub fn standing(ids: &[i64]) -> Result<Vec<Title>, Trouble> {
+    let q = "query($ids:[Int]){Page(perPage:50){media(id_in:$ids){$SHORT nextAiringEpisode{episode airingAt}}}}";
+    let mut titles = Vec::new();
+    // AniList gives at most 50 at a time.
+    for ids in ids.chunks(50) {
+        titles.extend(page(&ask(&query(q), json!({"ids": ids}))?));
+    }
+    Ok(titles)
 }
 
 /// Everything about one title.
@@ -320,6 +341,11 @@ mod tests {
     fn finds_a_real_title() {
         let found = find(Medium::Manga, &["Solo Leveling".to_string()]).unwrap().expect("it is there");
         assert!(!found.similar.is_empty() && found.kind_label() == "Manhwa");
-        assert!(!trending(Medium::Anime).unwrap().is_empty());
+        let popular = trending(Medium::Anime).unwrap();
+        assert!(!popular.is_empty());
+        let ids: Vec<i64> = popular.iter().map(|t| t.id).collect();
+        let now = standing(&ids).unwrap();
+        assert_eq!(now.len(), ids.len());
+        assert!(now.iter().any(|t| t.next.is_some()), "something popular is airing");
     }
 }

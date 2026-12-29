@@ -2,15 +2,16 @@
 
 use std::rc::Rc;
 
-use rune::{Color, Cx, El, GrowthSpec, col, el, row};
+use rune::{Cx, El, GrowthSpec, col, el, row};
 use rune_kit::Kit;
 
 use super::{
-    COVER_SHAPE, Card, EDGE, GAP, ago, bar, button, card, columns, cover, empty, facts, field, header,
-    icon_button, icons, primary, quiet, room, scroll, section, words,
+    COVER_SHAPE, Card, EDGE, GAP, ago, bar, button, card, columns, corner, cover, empty, facts, field, header,
+    icon_button, icons, primary, quiet, room, scroll, section, sides, words,
 };
 use crate::app::{Screen, State};
 use crate::library::count;
+use crate::settings::Side;
 use crate::store::Record;
 
 /// A line of the home screen.
@@ -21,12 +22,30 @@ enum Line {
 }
 
 pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
+    match s.settings.home {
+        Side::Manga => manga(s, cx, k),
+        Side::Anime => super::anime::home(s, cx, k),
+    }
+}
+
+/// How wide what is in the corner of the home screen is, the same on both sides so that nothing
+/// moves between them.
+const FIND: f32 = 236.0;
+const CHECK: f32 = 200.0;
+
+/// The top of the home screen, with the choice between its two sides. `about` is never empty: its
+/// line is what keeps the rest at the same height.
+pub fn top(s: &State, k: &Kit, about: String, find: El, check: El) -> El {
+    let tools = row().gap(12.0).items_center().child(find.w(FIND)).child(check.w(CHECK));
+    col()
+        .w_full()
+        .child(header(s, k, "Home", about, tools))
+        .child(sides(k, "home", s.settings.home, State::show_home))
+}
+
+fn manga(s: &State, cx: &Cx<State>, k: &Kit) -> El {
     let history = s.history();
     let page = col().w_full().h_full();
-    if history.is_empty() {
-        let head = header(s, k, "Home", "", row().child(check_button(s, k)));
-        return page.child(head).child(scroll(k, "home", col().w_full().px(EDGE).pb(36.0).child(welcome(k))));
-    }
     let find = field(
         k,
         "home-search",
@@ -36,9 +55,15 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
         |s| &mut s.history_query,
         |_, _| {},
     );
-    let tools = row().gap(12.0).items_center().child(find.w(220.0)).child(check_button(s, k));
-    let about = format!("{}, last read first", count(history.len(), "series"));
-    let page = page.child(header(s, k, "Home", about, tools));
+    let about = if history.is_empty() {
+        "Nothing read yet".to_string()
+    } else {
+        format!("{}, last read first", count(history.len(), "series"))
+    };
+    let page = page.child(top(s, k, about, find, check_button(s, k, true)));
+    if history.is_empty() {
+        return page.child(scroll(k, "home", col().w_full().px(EDGE).pb(36.0).child(welcome(k))));
+    }
 
     let words = s.history_query.text.trim().to_lowercase();
     let ids: Vec<i64> = history
@@ -76,10 +101,12 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
     page.child(scroll(k, "home", list))
 }
 
-pub fn check_button(s: &State, k: &Kit) -> El {
+/// Looks for new chapters in the library and, `with_history`, in all that was read.
+pub fn check_button(s: &State, k: &Kit, with_history: bool) -> El {
     button("Check for new chapters", &icons::RELOAD)
         .disabled(s.checking.is_some())
-        .on_press(|s: &mut State| s.check_for_new(true))
+        .help(if with_history { "For your library and everything you read" } else { "For the series in your library" })
+        .on_press(move |s: &mut State| s.check_for_new(true, with_history))
         .build(k)
         .key("check-new")
 }
@@ -155,6 +182,46 @@ fn now_reading(s: &State, k: &Kit, r: &Record) -> El {
     };
     let unread = r.unread();
     let left = if unread > 0 { format!("{} to read", count(unread, "chapter")) } else { String::new() };
+    let actions = row()
+        .gap(12.0)
+        .items_center()
+        .child(
+            primary(say)
+                .on_press(move |s: &mut State| s.continue_reading(id))
+                .build(k)
+                .key("continue"),
+        )
+        .children((!r.in_library).then(|| {
+            button("Add to library", &icons::HEART)
+                .on_press(move |s: &mut State| s.toggle_library(id))
+                .build(k)
+                .key("now-add")
+        }))
+        .child(quiet(k, left));
+    let picture = cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, 124.0, 180.0);
+    let now = Now {
+        cover: picture,
+        when: format!("Last read {}", ago(place.at)),
+        title: r.manga.title.clone(),
+        about,
+        share: place.fraction(),
+        actions,
+    };
+    now_card(k, now, "Open the series", move |s| s.open_series(id))
+}
+
+/// What the large card at the top of the home screen says.
+pub struct Now {
+    pub cover: El,
+    pub when: String,
+    pub title: String,
+    pub about: String,
+    pub share: f32,
+    pub actions: El,
+}
+
+/// The large card at the top of the home screen. Its cover opens the page of what it shows.
+pub fn now_card(k: &Kit, now: Now, open_label: &'static str, open: impl Fn(&mut State) + 'static) -> El {
     row()
         .w_full()
         .gap(22.0)
@@ -164,10 +231,10 @@ fn now_reading(s: &State, k: &Kit, r: &Record) -> El {
         .child(
             el().key("now-cover")
                 .role("button")
-                .label("Open the series")
-                .on_press(move |s: &mut State| s.open_series(id))
+                .label(open_label)
+                .on_press(open)
                 .press_scale(0.98)
-                .child(cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, 124.0, 180.0)),
+                .child(now.cover),
         )
         .child(
             col()
@@ -175,28 +242,11 @@ fn now_reading(s: &State, k: &Kit, r: &Record) -> El {
                 .min_w(0.0)
                 .justify_center()
                 .gap(7.0)
-                .child(quiet(k, format!("Last read {}", ago(place.at))))
-                .child(words(r.manga.title.clone(), 21.0, 660.0, k.c.text_base).max_lines(2).w_full())
-                .child(words(about, 14.0, 500.0, k.c.text_muted).truncate())
-                .child(bar(k, 300.0, place.fraction(), 5.0).my(4.0))
-                .child(
-                    row()
-                        .gap(12.0)
-                        .items_center()
-                        .child(
-                            primary(say)
-                                .on_press(move |s: &mut State| s.continue_reading(id))
-                                .build(k)
-                                .key("continue"),
-                        )
-                        .children((!r.in_library).then(|| {
-                            button("Add to library", &icons::HEART)
-                                .on_press(move |s: &mut State| s.toggle_library(id))
-                                .build(k)
-                                .key("now-add")
-                        }))
-                        .child(quiet(k, left)),
-                ),
+                .child(quiet(k, now.when))
+                .child(words(now.title, 21.0, 660.0, k.c.text_base).max_lines(2).w_full())
+                .child(words(now.about, 14.0, 500.0, k.c.text_muted).truncate())
+                .child(bar(k, 300.0, now.share, 5.0).my(4.0))
+                .child(now.actions),
         )
 }
 
@@ -213,11 +263,10 @@ fn place_card(s: &State, k: &Kit, width: f32, r: &Record) -> El {
         .build(k)
         .key(format!("home-info-{id}"));
     let add = (!r.in_library).then(|| {
-        let add = icon_button(&icons::HEART, "Add to your library")
+        icon_button(&icons::HEART, "Add to your library")
             .on_press(move |s: &mut State| s.toggle_library(id))
             .build(k)
-            .key(format!("home-add-{id}"));
-        el().radius(8.0).fill(Color::BLACK.alpha(0.6)).child(add)
+            .key(format!("home-add-{id}"))
     });
     card(
         s,
@@ -234,13 +283,7 @@ fn place_card(s: &State, k: &Kit, width: f32, r: &Record) -> El {
         },
     )
     .on_press(move |s: &mut State| s.continue_reading(id))
-    .child(
-        row()
-            .pin(None, Some(6.0), Some(6.0), None)
-            .gap(6.0)
-            .children(add)
-            .child(el().radius(8.0).fill(Color::BLACK.alpha(0.6)).child(details)),
-    )
+    .child(corner(add.into_iter().chain([details]).collect()))
 }
 
 /// A series that opens its page.

@@ -219,36 +219,45 @@ impl State {
     pub fn check_if_due(&mut self) {
         let due = now_ms().saturating_sub(self.settings.checked_at) > 6 * HOUR_MS;
         if self.settings.check_updates && due {
-            self.check_for_new(false);
+            self.check_for_new(false, false);
         }
     }
 
-    pub fn check_for_new(&mut self, asked: bool) {
+    /// Looks for new chapters in the library and, `with_history`, in everything else that was read.
+    pub fn check_for_new(&mut self, asked: bool, with_history: bool) {
         if self.checking.is_some() {
             return;
         }
         let series: Vec<Manga> = self
             .records
             .values()
-            .filter(|r| r.in_library && !matches!(r.shelf, Shelf::Finished | Shelf::Dropped))
+            .filter(|r| match r.in_library {
+                true => !matches!(r.shelf, Shelf::Finished | Shelf::Dropped),
+                false => with_history && r.last.is_some(),
+            })
             .map(|r| r.manga.seed())
             .collect();
         if series.is_empty() {
             if asked {
-                self.say("Add series to your library to hear about new chapters");
+                self.say(if with_history {
+                    "Read something first to hear about its new chapters"
+                } else {
+                    "Add series to your library to hear about new chapters"
+                });
             }
             return;
         }
         if self.handle.is_none() {
             return;
         }
+        let ids: Vec<i64> = series.iter().map(|m| m.id).collect();
         self.checking = Some((0, series.len()));
         self.settings.checked_at = now_ms();
         self.save_settings();
         self.read_all_series(series, |s| &mut s.checking, move |s| {
             s.checking = None;
             let (series, chapters) =
-                s.with_new().iter().fold((0, 0), |(n, c), r| (n + 1, c + r.fresh.len()));
+                ids.iter().filter_map(|id| s.record(*id)).filter(|r| !r.fresh.is_empty()).fold((0, 0), |(n, c), r| (n + 1, c + r.fresh.len()));
             if chapters > 0 {
                 s.say(format!("{} in {}", count(chapters, "new chapter"), count(series, "series")));
             } else if asked {

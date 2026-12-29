@@ -1,22 +1,29 @@
 //! Anime: the person's own list, what is popular, and one title's page.
 
-use rune::{Cx, El, Tx, col, el, row};
-use rune_kit::{Kit, Select};
+use rune::{Cx, El, TextEdit, Tx, col, el, row};
+use rune_kit::{Kit, Select, Spinner};
 
 use super::browse::{relation_label, title_card};
+use super::series::{DownloadForm, download_form};
 use super::{
-    Card, EDGE, busy, button, card, columns, cover, day, empty, facts, field, header, home, icon_button,
-    icons, open_link, primary, quiet, room, scroll, trouble, words,
+    Card, EDGE, ago, busy, button, card, chip, columns, corner, cover, day, empty, facts, field, header, home,
+    icon_button, icons, open_link, primary, quiet, room, scroll, trouble, words,
 };
 use crate::anilist::{Medium, Title};
-use crate::anime::{Watch, Watched};
+use crate::anime::{Kept, Watch, Watched, is_seen};
 use crate::app::State;
 use crate::cache::now_ms;
+use crate::library::Picker;
+use crate::miruro::AudioMode;
 
 const NOT_KEPT: &str = "Not in your list";
+/// The narrowest an episode's tile gets, how tall it is, and the space between two.
+const TILE: f32 = 68.0;
+const TILE_HEIGHT: f32 = 46.0;
+const TILE_GAP: f32 = 8.0;
 
 pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
-    let (across, size) = columns(room(cx));
+    let (_, size) = columns(room(cx));
     let a = &s.anime;
     let page = col().w_full().h_full().child(header(s, k, "Anime", "", row())).child(
         row()
@@ -51,26 +58,166 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
             body = body.child(home::shelf(k, watch.label(), None, cards));
         }
     }
+    body = body.child(found(s, k, size));
+    page.child(scroll(k, "anime", body))
+}
+
+/// What AniList found, or what is popular while nothing was searched for.
+fn found(s: &State, k: &Kit, size: f32) -> El {
+    let a = &s.anime;
+    if let Some(e) = &a.trouble {
+        return trouble(k, e, State::search_anime, Vec::new());
+    }
+    if a.loading {
+        return busy(k, "Asking AniList…");
+    }
+    if a.results.is_empty() {
+        return empty(k, &icons::ANIME, "Nothing found", "Try fewer words or another name.", None);
+    }
     let title = if a.shown_for.is_empty() {
         "Popular right now".to_string()
     } else {
         format!("Results for \"{}\"", a.shown_for)
     };
-    if let Some(e) = &a.trouble {
-        body = body.child(trouble(k, e, State::search_anime, Vec::new()));
-    } else if a.loading {
-        body = body.child(busy(k, "Asking AniList…"));
-    } else if a.results.is_empty() {
-        body = body.child(empty(k, &icons::ANIME, "Nothing found", "Try fewer words or another name.", None));
+    let cards = a.results.iter().map(|t| {
+        let year = if t.year > 0 { t.year.to_string() } else { String::new() };
+        title_card(s, k, size, "result", t, &facts([t.kind_label(), &year, t.status_label()]))
+    });
+    home::shelf(k, &title, None, cards.collect())
+}
+
+/// The anime side of the home screen: what to go on with, what is planned, and more to add.
+pub fn home(s: &State, cx: &Cx<State>, k: &Kit) -> El {
+    let (_, size) = columns(room(cx));
+    let find = field(
+        k,
+        "home-anime-search",
+        &s.anime.query,
+        "Filter, or Enter to find more",
+        &icons::SEARCH,
+        |s| &mut s.anime.query,
+        |s, _| s.search_anime(),
+    );
+    let typed = s.anime.query.text.trim().to_lowercase();
+    let mut list: Vec<&Watched> =
+        s.anime.list.iter().filter(|w| w.title.title.to_lowercase().contains(&typed)).collect();
+    list.sort_by_key(|w| std::cmp::Reverse(w.at));
+    let watching = s.anime.list.iter().filter(|w| w.state == Watch::Watching).count();
+    let about = if watching > 0 {
+        format!("{watching} being watched, last watched first")
     } else {
-        let cards = a.results.iter().map(|t| {
-            let year = if t.year > 0 { t.year.to_string() } else { String::new() };
-            title_card(s, k, size, "result", t, &facts([t.kind_label(), &year, t.status_label()]))
-        });
-        body = body.child(home::shelf(k, &title, None, cards.collect()));
+        "Nothing being watched yet".to_string()
+    };
+    let check = button("Check for new episodes", &icons::RELOAD)
+        .disabled(s.anime.checking)
+        .on_press(State::check_for_episodes)
+        .build(k)
+        .key("check-episodes");
+    let page = col().w_full().h_full().child(home::top(s, k, about, find, check));
+
+    let mut body = col().w_full().px(EDGE).pb(36.0).gap(30.0);
+    // The last one watched stands out, except among what was filtered.
+    let last = list.iter().position(|w| w.state == Watch::Watching && w.up_next().is_some());
+    if let Some(at) = last.filter(|_| typed.is_empty()) {
+        body = body.child(now_watching(s, k, list.remove(at)));
+    } else if s.anime.list.is_empty() {
+        body = body.child(quiet(
+            k,
+            "Press the heart on an anime to add it to your list. It will be here to go on with.",
+        ));
     }
-    let _ = across;
-    page.child(scroll(k, "anime", body))
+    for watch in Watch::ALL {
+        // What is over with is only looked for by name.
+        if typed.is_empty() && matches!(watch, Watch::Finished | Watch::Dropped) {
+            continue;
+        }
+        let cards: Vec<El> =
+            list.iter().filter(|w| w.state == watch).map(|w| place_card(s, k, size, w)).collect();
+        if !cards.is_empty() {
+            let title = if watch == Watch::Watching { "Continue watching" } else { watch.label() };
+            body = body.child(home::shelf(k, title, None, cards));
+        }
+    }
+    page.child(scroll(k, "home-anime", body.child(found(s, k, size))))
+}
+
+/// When the next episode airs, for a title that was watched as far as it goes.
+fn airs(w: &Watched) -> Option<String> {
+    let (episode, at) = w.title.next.filter(|(_, at)| at * 1000 > now_ms())?;
+    Some(format!("Episode {episode} airs {}", day(at * 1000)))
+}
+
+/// The anime that was watched last, one press away from its next episode.
+fn now_watching(s: &State, k: &Kit, w: &Watched) -> El {
+    let id = w.title.id;
+    let next = w.up_next().unwrap_or(1);
+    let open = w.title.clone();
+    let actions = row()
+        .gap(12.0)
+        .items_center()
+        .child(
+            primary(format!("Watch episode {next}"))
+                .icon(&icons::PLAY)
+                .on_press(move |s: &mut State| s.watch_next_for(id))
+                .build(k)
+                .key("continue-anime"),
+        )
+        .child(
+            button("Mark as seen", &icons::CHECK)
+                .on_press(move |s: &mut State| s.watch_episodes(id, 1))
+                .build(k)
+                .key("now-seen"),
+        );
+    let now = home::Now {
+        cover: cover(s, "", &w.title.cover, &w.title.title, 124.0, 180.0),
+        when: format!("{} {}", if w.seen > 0 { "Last watched" } else { "Added" }, ago(w.at)),
+        title: w.title.title.clone(),
+        about: if w.title.count > 0 { format!("{} seen", episodes(w)) } else { episodes(w) },
+        share: if w.title.count > 0 { w.seen as f32 / w.title.count as f32 } else { 0.0 },
+        actions,
+    };
+    home::now_card(k, now, "Open the anime", move |s| s.open_title(open.clone()))
+}
+
+/// An anime that plays its next episode, with its page and a tick for that episode in the corner.
+/// With nothing left to play it opens its page.
+fn place_card(s: &State, k: &Kit, width: f32, w: &Watched) -> El {
+    let id = w.title.id;
+    let next = w.up_next();
+    let (open, page) = (w.title.clone(), w.title.clone());
+    let what = match next {
+        Some(n) => format!("Watch episode {n}"),
+        None => airs(w).unwrap_or_else(|| w.title.status_label().to_string()),
+    };
+    let tick = next.map(|_| {
+        icon_button(&icons::CHECK, "Mark next episode seen")
+            .on_press(move |s: &mut State| s.watch_episodes(id, 1))
+            .build(k)
+            .key(format!("home-seen-{id}"))
+    });
+    let details = icon_button(&icons::INFO, "Open the anime")
+        .on_press(move |s: &mut State| s.open_title(page.clone()))
+        .build(k)
+        .key(format!("home-anime-info-{id}"));
+    card(
+        s,
+        k,
+        width,
+        Card {
+            key: format!("home-anime-{id}"),
+            cover: &w.title.cover,
+            title: &w.title.title,
+            about: what,
+            badge: (w.fresh > 0).then(|| format!("{} new", w.fresh)),
+            progress: (w.title.count > 0).then(|| w.seen as f32 / w.title.count as f32),
+            ..Default::default()
+        },
+    )
+    .on_press(move |s: &mut State| match next {
+        Some(_) => s.watch_next_for(id),
+        None => s.open_title(open.clone()),
+    })
+    .child(corner(tick.into_iter().chain([details]).collect()))
 }
 
 fn episodes(w: &Watched) -> String {
@@ -100,12 +247,26 @@ fn list_card(s: &State, k: &Kit, width: f32, w: &Watched) -> El {
     .on_press(move |s: &mut State| s.open_title(open.clone()));
     let mut whole = col().w(width).gap(8.0).child(picture);
     if more && w.state != Watch::Dropped {
+        let next_ep = w.seen + 1;
         whole = whole.child(
-            button(format!("Seen episode {}", w.seen + 1), &icons::CHECK)
-                .on_press(move |s: &mut State| s.watch_episodes(id, 1))
-                .build(k)
+            row()
                 .w_full()
-                .key(format!("seen-{id}")),
+                .gap(6.0)
+                .items_center()
+                .child(
+                    primary(format!("Watch ep {next_ep}"))
+                        .icon(&icons::PLAY)
+                        .on_press(move |s: &mut State| s.watch_next_for(id))
+                        .build(k)
+                        .grow(1.0)
+                        .key(format!("play-{id}")),
+                )
+                .child(
+                    icon_button(&icons::CHECK, "Mark next episode seen")
+                        .on_press(move |s: &mut State| s.watch_episodes(id, 1))
+                        .build(k)
+                        .key(format!("seen-{id}")),
+                ),
         );
     }
     whole
@@ -134,6 +295,9 @@ pub fn title(s: &State, cx: &Cx<State>, k: &Kit, id: i64, layer: &mut Vec<El>) -
     }
     if !t.description.is_empty() {
         body = body.child(words(t.description.clone(), 13.5, 400.0, k.c.text_muted).wrap().max_w(720.0));
+    }
+    if t.status != "NOT_YET_RELEASED" {
+        body = body.child(episodes_section(s, k, id, room(cx) - 280.0 - EDGE, layer));
     }
     if !t.links.is_empty() {
         let links = t.links.iter().map(|l| open_link(k, &l.site, l.url.clone()).key(format!("watch-{}", l.url)));
@@ -206,6 +370,30 @@ fn panel(s: &State, k: &Kit, t: &Title, layer: &mut Vec<El>) -> El {
     });
     if t.status != "NOT_YET_RELEASED" {
         let seen = entry.map_or(0, |e| e.seen);
+        let next_ep = seen + 1;
+        let total = t.count;
+        let watch_label = if seen == 0 {
+            "Watch episode 1".to_string()
+        } else if total > 0 && seen >= total {
+            "Rewatch episode 1".to_string()
+        } else {
+            format!("Watch episode {next_ep}")
+        };
+        panel = panel.child(
+            primary(watch_label)
+                .icon(&icons::PLAY)
+                .control_size(rune_kit::ControlSize::Large)
+                .on_press(move |s: &mut State| {
+                    if total > 0 && seen >= total {
+                        s.watch_anime_episode(id, "1".to_string());
+                    } else {
+                        s.watch_next_for(id);
+                    }
+                })
+                .build(k)
+                .w_full()
+                .key("watch-next"),
+        );
         let label = match t.count {
             0 => format!("{seen} seen"),
             n => format!("{seen} of {n} seen"),
@@ -247,4 +435,150 @@ fn panel(s: &State, k: &Kit, t: &Title, layer: &mut Vec<El>) -> El {
             .key("find-manga"),
     );
     col().w(280.0).h_full().child(scroll(k, "title-panel", panel))
+}
+
+/// How many episode tiles fit side by side in some width, and how wide each is.
+fn episode_columns(width: f32) -> (usize, f32) {
+    let count = (((width + TILE_GAP) / (TILE + TILE_GAP)).floor() as usize).max(1);
+    (count, ((width - TILE_GAP * (count - 1) as f32) / count as f32).floor())
+}
+
+/// One episode in the grid: tinted when it was watched, outlined when it is the next one, and with
+/// a mark in its corner when it is on this computer or on its way.
+fn episode_tile(s: &State, k: &Kit, id: i64, ep: &str, seen: u32, kept: &Kept, width: f32) -> El {
+    let mode = s.settings.anime_mode;
+    let watched = is_seen(ep, seen);
+    let next = ep == (seen + 1).to_string();
+    let downloading = s.anime.is_downloading(id, ep, mode);
+    let downloaded = !downloading && kept.has(ep, mode);
+    let mut about = format!("Watch episode {ep}");
+    for (so, what) in [(watched, "watched"), (downloading, "downloading"), (downloaded, "downloaded")] {
+        if so {
+            about.push_str(&format!(" · {what}"));
+        }
+    }
+    let (fill, line, ink) = if watched {
+        (k.c.bg_accent.alpha(0.24), k.c.bg_accent.alpha(0.5), k.c.text_base)
+    } else if next {
+        (k.c.surface_base, k.c.bg_accent, k.c.text_base)
+    } else {
+        (k.c.surface_base, k.c.border_base, k.c.text_muted)
+    };
+    let mark = if downloading {
+        Some(Spinner::new().size(11.0).build(k))
+    } else {
+        downloaded.then(|| rune::icon(&icons::DOWNLOAD, 12.0).color(k.c.success.icon))
+    };
+    let play = ep.to_string();
+    el().key(format!("ep-{ep}"))
+        .role("button")
+        .label(about.clone())
+        .help(about)
+        .focusable(true)
+        .size(width, TILE_HEIGHT)
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, line)
+        .hover(k.c.hover)
+        .press_scale(0.97)
+        .cursor(rune::Cursor::Pointer)
+        .center()
+        .child(words(ep.to_string(), 14.0, 600.0, ink))
+        .children(mark.map(|m| el().pin(None, Some(5.0), Some(5.0), None).child(m)))
+        .on_press(move |s: &mut State| s.watch_anime_episode(id, play.clone()))
+}
+
+/// The choice between subtitles and a dub.
+fn mode_chips(s: &State, k: &Kit, prefix: &str) -> El {
+    row().gap(6.0).children(
+        AudioMode::ALL
+            .into_iter()
+            .map(|m| {
+                let key = format!("{prefix}-{}", m.label());
+                chip(k, key, m.label().to_string(), s.settings.anime_mode == m).on_press(move |s: &mut State| {
+                    s.settings.anime_mode = m;
+                    s.save_settings();
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The dialog that asks which episodes to download.
+fn episode_picker(s: &State, k: &Kit, id: i64, layer: &mut Vec<El>) {
+    let audio = row()
+        .w_full()
+        .items_center()
+        .child(words("Audio", 13.5, 560.0, k.c.text_base).grow(1.0))
+        .child(mode_chips(s, k, "picker-mode"));
+    let form = DownloadForm {
+        title: "Download episodes",
+        description: "Episodes that are already here are left out.",
+        left: "unwatched",
+        numbers: "Episodes, such as 1-12, 15, 20-",
+        extra: Some(audio),
+    };
+    let take = move |s: &mut State, pick| {
+        let episodes = s.picked_episodes(id, pick);
+        if !episodes.is_empty() {
+            s.picker = None;
+            s.download_episodes(id, episodes);
+        }
+    };
+    download_form(s, k, form, |pick| s.picked_episodes(id, pick).len(), take, layer);
+}
+
+fn episodes_section(s: &State, k: &Kit, id: i64, width: f32, layer: &mut Vec<El>) -> El {
+    let seen = s.anime.entry(id).map_or(0, |e| e.seen);
+    let listed = s.anime.catalog(id).is_some_and(|c| !c.loading && c.trouble.is_none() && !c.episodes.is_empty());
+    if listed && s.picker.as_ref().is_some_and(|p| p.series == id) {
+        episode_picker(s, k, id, layer);
+    }
+    let header_row = row()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .child(super::section(k, "Episodes"))
+        .child(mode_chips(s, k, "anime-mode"))
+        .child(el().grow(1.0))
+        .children(listed.then(|| {
+            button("Download", &icons::DOWNLOAD)
+                .on_press(move |s: &mut State| {
+                    s.picker = Some(Picker { series: id, numbers: TextEdit::default() });
+                })
+                .build(k)
+                .key("episodes-download")
+        }))
+        .child(
+            icon_button(&icons::RELOAD, "Refresh episodes")
+                .on_press(move |s: &mut State| s.load_anime_episodes(id, true))
+                .build(k)
+                .key("episodes-reload"),
+        );
+
+    let mut box_el = col().w_full().gap(12.0).child(header_row);
+    match s.anime.catalog(id) {
+        None => {
+            box_el = box_el.child(busy(k, "Finding episodes on Miruro…"));
+        }
+        Some(cat) if cat.loading => {
+            box_el = box_el.child(busy(k, "Finding episodes on Miruro…"));
+        }
+        Some(cat) if cat.trouble.is_some() => {
+            if let Some(e) = &cat.trouble {
+                box_el = box_el.child(trouble(k, e, move |s: &mut State| s.load_anime_episodes(id, true), Vec::new()));
+            }
+        }
+        Some(cat) if cat.episodes.is_empty() => {
+            box_el = box_el.child(quiet(k, "No released episodes found yet."));
+        }
+        Some(cat) => {
+            let kept = Kept::of(id);
+            let (_, size) = episode_columns(width);
+            let tiles = cat.episodes.iter().map(|ep| episode_tile(s, k, id, ep, seen, &kept, size));
+            let tiles = tiles.collect::<Vec<_>>();
+            box_el = box_el.child(row().w_full().flex_wrap().gaps(TILE_GAP, TILE_GAP).children(tiles));
+        }
+    }
+    box_el
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::categories::Category;
 use crate::download::DownloadConfig;
+use crate::miruro::AudioMode;
 use crate::store::ReadMode;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,25 @@ impl Zoom {
     }
 }
 
+/// Which half of a screen is shown, where it has one for each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    #[default]
+    Manga,
+    Anime,
+}
+
+impl Side {
+    pub const ALL: [Side; 2] = [Side::Manga, Side::Anime];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Side::Manga => "Manga",
+            Side::Anime => "Anime",
+        }
+    }
+}
+
 /// How the library is ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LibrarySort {
@@ -80,6 +100,10 @@ impl LibrarySort {
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
+    /// The side of the home screen that was open last.
+    pub home: Side,
+    /// The same for the downloads.
+    pub downloads: Side,
     /// The layout a series opens in until another is picked for it.
     pub mode: ReadMode,
     pub zoom: Zoom,
@@ -116,6 +140,14 @@ pub struct Settings {
     pub backups: bool,
     /// Where backups go; empty means beside the app's data.
     pub backup_folder: String,
+    /// Preferred anime audio track (Sub or Dub).
+    pub anime_mode: AudioMode,
+    /// Preferred anime stream quality ("best", "1080p", "720p", "480p", "360p", "worst").
+    pub anime_quality: String,
+    /// Automatically skip anime intros and outros when skip times are available.
+    pub anime_auto_skip: bool,
+    /// Built-in anime player volume (0.0 to 1.0).
+    pub anime_volume: f32,
 }
 
 /// English sources that read well from start to end when they were last tried (see
@@ -137,6 +169,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             appearance: Appearance::System,
+            home: Side::default(),
+            downloads: Side::default(),
             mode: ReadMode::Webtoon,
             zoom: Zoom::default(),
             scroll_speed: 4,
@@ -158,6 +192,10 @@ impl Default for Settings {
             categories: Vec::new(),
             backups: true,
             backup_folder: String::new(),
+            anime_mode: AudioMode::Sub,
+            anime_quality: "best".to_string(),
+            anime_auto_skip: false,
+            anime_volume: 1.0,
         }
     }
 }

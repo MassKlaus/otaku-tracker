@@ -541,27 +541,60 @@ fn disk_button(s: &State, k: &Kit, r: &Record, c: &Chapter) -> El {
 /// The dialog that asks which chapters to download.
 fn picker(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) {
     let id = r.manga.id;
+    let form = DownloadForm {
+        title: "Download chapters",
+        description: "Chapters that are already here are left out.",
+        left: "unread",
+        numbers: "Chapters, such as 1-20, 25, 30-",
+        extra: None,
+    };
+    download_form(s, k, form, |pick| s.picked(id, pick).len(), move |s, pick| take(s, id, pick), layer);
+}
+
+/// What a download form says about the things it downloads.
+pub struct DownloadForm {
+    pub title: &'static str,
+    pub description: &'static str,
+    /// What is still to be read or watched: `unread`, `unwatched`.
+    pub left: &'static str,
+    /// The hint in the field for numbers.
+    pub numbers: &'static str,
+    /// More to choose, over the rest.
+    pub extra: Option<El>,
+}
+
+/// The dialog that asks how much to download: the next few, all that is left, or by number.
+/// It is open while there is a `picker`.
+pub fn download_form(
+    s: &State,
+    k: &Kit,
+    form: DownloadForm,
+    count: impl Fn(Pick) -> usize,
+    take: impl Fn(&mut State, Pick) + Copy + 'static,
+    layer: &mut Vec<El>,
+) {
+    let Some(picker) = &s.picker else { return };
     let choice = |key: &'static str, label: String, pick: Pick| {
-        let n = s.picked(id, pick).len();
+        let n = count(pick);
         rune_kit::Button::new(format!("{label} ({n})"))
             .control_size(rune_kit::ControlSize::Large)
             .disabled(n == 0)
-            .on_press(move |s: &mut State| take(s, id, pick))
+            .on_press(move |s: &mut State| take(s, pick))
             .build(k)
             .w_full()
             .key(key)
     };
-    let Some(picker) = &s.picker else { return };
-    let typed = s.picked(id, Pick::Numbers).len();
+    let left = form.left;
+    let typed = count(Pick::Numbers);
     let mut choices = col().w_full().gap(8.0);
     for (key, n) in [("next-1", 1), ("next-5", 5), ("next-10", 10), ("next-25", 25)] {
-        if s.picked(id, Pick::NextUnread(n)).len() == n {
-            let label = if n == 1 { "Next unread".to_string() } else { format!("Next {n} unread") };
+        if count(Pick::NextUnread(n)) == n {
+            let label = if n == 1 { format!("Next {left}") } else { format!("Next {n} {left}") };
             choices = choices.child(choice(key, label, Pick::NextUnread(n)));
         }
     }
     let choices = choices
-        .child(choice("all-unread", "All unread".into(), Pick::Unread))
+        .child(choice("all-unread", format!("All {left}"), Pick::Unread))
         .child(choice("everything", "Everything".into(), Pick::Everything));
     let numbers = row()
         .w_full()
@@ -572,14 +605,14 @@ fn picker(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) {
                 k,
                 "picker-numbers",
                 &picker.numbers,
-                "Chapters, such as 1-20, 25, 30-",
+                form.numbers,
                 &icons::SELECT,
                 |s| match &mut s.picker {
                     Some(picker) => &mut picker.numbers,
                     // The field goes away with the picker, so this is never typed into.
                     None => &mut s.query,
                 },
-                move |s, _| take(s, id, Pick::Numbers),
+                move |s, _| take(s, Pick::Numbers),
             )
             .grow(1.0),
         )
@@ -587,16 +620,17 @@ fn picker(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) {
             rune_kit::Button::new(format!("Download ({typed})"))
                 .variant(ButtonVariant::Contrast)
                 .disabled(typed == 0)
-                .on_press(move |s: &mut State| take(s, id, Pick::Numbers))
+                .on_press(move |s: &mut State| take(s, Pick::Numbers))
                 .build(k)
                 .key("picker-go"),
         );
-    Dialog::new("picker", "Download chapters")
+    let body = col().w_full().px(16.0).pb(16.0).gap(14.0).children(form.extra).child(choices).child(numbers);
+    Dialog::new("picker", form.title)
         .open(true)
         .fit()
-        .description("Chapters that are already here are left out.")
+        .description(form.description)
         .on_close(|s: &mut State| s.picker = None)
-        .child(col().w_full().px(16.0).pb(16.0).gap(14.0).child(choices).child(numbers))
+        .child(body)
         .build(k, layer);
 }
 

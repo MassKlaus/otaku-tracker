@@ -4,12 +4,15 @@
 use rune::TextEdit;
 
 use crate::anilist::{Link, Medium, Title};
-use crate::anime::{Watch, Watched};
+use crate::anime::{MiruroCatalog, Watch, Watched};
 use crate::app::{Engine, Screen, State};
 use crate::bridge::{Filters, Query, Trouble};
 use crate::browse::{Alternatives, Hits, Match, Search};
 use crate::cache::{self, CachedChapter, ChapterPage, now_ms};
 use crate::library::Picker;
+use crate::settings::Side;
+use crate::episodes::{EpisodeJob, EpisodeStatus, StoredAnime, StoredEpisode};
+use crate::miruro::AudioMode;
 use crate::marks::Mark;
 use crate::stats::{Day, day_of};
 use crate::suggest::Suggestion;
@@ -23,6 +26,15 @@ type Scene = (&'static str, fn(&mut State));
 
 pub const ALL: &[Scene] = &[
     ("home", |s| filled(s)),
+    ("home-anime", |s| {
+        filled(s);
+        s.settings.home = Side::Anime;
+    }),
+    ("home-anime-new", |s| {
+        filled(s);
+        s.settings.home = Side::Anime;
+        s.anime.list.clear();
+    }),
     ("home-new", |s| s.engine = Engine::Ready),
     ("light", light),
     ("library", |s| at(s, Screen::Library)),
@@ -37,6 +49,11 @@ pub const ALL: &[Scene] = &[
     ("alternatives", alternatives),
     ("anime", |s| at(s, Screen::Anime)),
     ("title", title),
+    ("title-download", |s| {
+        title(s);
+        s.picker = Some(Picker { series: 300, numbers: TextEdit::new("20-25") });
+        s.anime.jobs.push(episode_job(9, EpisodeStatus::Fetching { bytes: 40 << 20 }));
+    }),
     ("history", |s| at(s, Screen::History)),
     ("marks", marks),
     ("note", |s| {
@@ -46,6 +63,7 @@ pub const ALL: &[Scene] = &[
     ("stats", |s| at(s, Screen::Stats)),
     ("stats-new", |s| at_only(s, Screen::Stats)),
     ("downloads", downloads),
+    ("downloads-anime", downloads_anime),
     ("confirm", confirm),
     ("music", music),
     ("music-series", music_series),
@@ -227,6 +245,7 @@ fn filled(s: &mut State) {
             state: if n < 3 { Watch::Watching } else { Watch::Planned },
             seen: n as u32 * 3,
             at: now_ms() - n as u64,
+            fresh: u32::from(n == 1) * 2,
         })
         .collect();
 }
@@ -461,6 +480,9 @@ fn title(s: &mut State) {
         vec![("SOURCE".into(), a_title(41, Medium::Manga)), ("SEQUEL".into(), a_title(42, Medium::Anime))];
     t.similar = (0..9).map(|n| a_title(50 + n, Medium::Anime)).collect();
     s.anime.details.insert(300, t);
+    s.anime.list[0].seen = 5;
+    let episodes = (1..=28).map(|n| n.to_string()).collect();
+    s.anime.catalogs.insert(300, MiruroCatalog { episodes, ..Default::default() });
     s.go(Screen::Anime);
     s.go(Screen::Title(300));
 }
@@ -500,6 +522,35 @@ fn downloads(s: &mut State) {
     s.cache.stats.downloads = 69 << 20;
     s.unfolded.insert(second.id);
     s.screen = Screen::Downloads;
+}
+
+fn episode_job(n: u64, status: EpisodeStatus) -> EpisodeJob {
+    EpisodeJob {
+        number: n,
+        title: a_title(300, Medium::Anime),
+        show: String::new(),
+        episode: n.to_string(),
+        mode: AudioMode::Sub,
+        status,
+        stop: Default::default(),
+    }
+}
+
+fn downloads_anime(s: &mut State) {
+    downloads(s);
+    s.settings.downloads = Side::Anime;
+    s.anime.jobs = vec![
+        episode_job(6, EpisodeStatus::Done),
+        episode_job(7, EpisodeStatus::Fetching { bytes: 212 << 20 }),
+        episode_job(8, EpisodeStatus::Failed("No playable stream found for download".into())),
+        episode_job(9, EpisodeStatus::Waiting),
+    ];
+    let episode = |n: u64| StoredEpisode { episode: n.to_string(), mode: AudioMode::Sub, bytes: (300 + n) << 20 };
+    s.anime.stored = vec![
+        StoredAnime { title: a_title(301, Medium::Anime), episodes: (1..=5).map(episode).collect() },
+        StoredAnime { title: a_title(300, Medium::Anime), episodes: vec![episode(6)] },
+    ];
+    s.anime.unfolded.insert(301);
 }
 
 /// A chapter with drawn pages: a grey sheet with panels on it.

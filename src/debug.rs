@@ -237,7 +237,8 @@ fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
         "backup" => s.back_up(crate::backup::Why::Asked),
         "restore" => s.ask_restore(words()?.into()),
         "yes" => s.confirmed(),
-        "check" => s.check_for_new(true),
+        "check" => s.check_for_new(true, false),
+        "check-episodes" => s.check_for_episodes(),
         "import" => s.import_backup(words()?.into()),
         "songs" => {
             let list = s.music.open.unwrap_or_else(|| s.new_playlist());
@@ -358,7 +359,7 @@ fn state(s: &State) -> Value {
         "log": s.log,
         "totals": [totals.chapters, totals.series, totals.genres.iter().take(8).collect::<Vec<_>>(), totals.most.iter().take(5).collect::<Vec<_>>()],
         "stored": s.cache.downloaded.len(),
-        "anime": {"results": s.anime.results.len(), "list": s.anime.list.len(), "loading": s.anime.loading},
+        "anime": {"results": s.anime.results.len(), "list": s.anime.list.len(), "loading": s.anime.loading, "checking": s.anime.checking},
     })
 }
 

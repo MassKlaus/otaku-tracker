@@ -430,3 +430,95 @@ fn a_playlist_gets_its_genres() {
     assert!(rt.state.tagging.is_none());
     assert_eq!(rt.state.music.playlist(2).unwrap().genres, ["martial arts", "horror", "tower climbing"]);
 }
+
+#[test]
+fn episodes_are_downloaded_from_the_form_and_played_from_the_grid() {
+    let mut rt = open("title");
+    press(&mut rt, "episodes-download");
+    assert!(rt.state.picker.is_some());
+    // Pressing a choice closes the form. No show was resolved here, so nothing is fetched.
+    press(&mut rt, "next-5");
+    assert!(rt.state.picker.is_none());
+    assert_eq!(rt.state.screen, Screen::Title(300));
+    press(&mut rt, "ep-7");
+    assert_eq!(rt.state.screen, Screen::Watch);
+    assert_eq!(rt.state.watching.as_ref().expect("an episode is open").episode, "7");
+}
+
+#[test]
+fn home_has_an_anime_side_to_go_on_from_and_add_to() {
+    let mut rt = open("home");
+    press(&mut rt, "home-tab-Anime");
+    assert!(rt.find("continue-anime").is_some() && rt.find("continue").is_none());
+    // The one watched last has seen nothing yet.
+    press(&mut rt, "now-seen");
+    assert_eq!(rt.state.anime.entry(300).unwrap().seen, 1);
+    press(&mut rt, "home-anime-301");
+    assert_eq!(rt.state.screen, Screen::Watch);
+    assert_eq!(rt.state.watching.as_ref().expect("an episode is open").id, 301);
+
+    let mut rt = open("home-anime-new");
+    press(&mut rt, "result-add-200");
+    assert_eq!(rt.state.anime.entry(200).unwrap().state, crate::anime::Watch::Planned);
+    assert_eq!(rt.state.screen, Screen::Home, "adding does not open it");
+    assert!(rt.find("result-add-200").is_none());
+    press(&mut rt, "home-anime-info-200");
+    assert_eq!(rt.state.screen, Screen::Title(200));
+}
+
+#[test]
+fn nothing_at_the_top_of_home_moves_between_its_sides() {
+    for scene in ["home", "home-new", "home-anime-new"] {
+        let mut rt = open(scene);
+        let mut top = |side: &str, find: &str, check: &str| {
+            press(&mut rt, &format!("home-tab-{side}"));
+            ["home-tab-Manga", "home-tab-Anime", find, check].map(|key| rt.find(key).expect("it is on screen"))
+        };
+        let manga = top("Manga", "home-search", "check-new");
+        let anime = top("Anime", "home-anime-search", "check-episodes");
+        assert_eq!(manga, anime, "{scene}");
+    }
+}
+
+#[test]
+fn browse_adds_without_opening() {
+    let mut rt = open("results");
+    let (id, title) = (1, rt.state.record(1).unwrap().manga.title.clone());
+    rt.update(move |s, _| s.records.get_mut(&id).unwrap().in_library = false);
+    settle(&mut rt);
+    press(&mut rt, "hit-MANGADEX-add-1");
+    assert!(rt.state.record(id).unwrap().in_library, "{title} was added");
+    assert_eq!(rt.state.screen, Screen::Browse);
+
+    let mut rt = open("browse");
+    // Titles from AniList are looked for on the sources first, with a sign that it goes on.
+    let list = &rt.state.suggestions.list;
+    let new = list.iter().find(|s| !rt.state.has_title(&s.title)).expect("one isn't in the library").title.id;
+    let heart = format!("for-you-add-{new}");
+    press(&mut rt, &heart);
+    assert_eq!(rt.state.adding.len(), 1);
+    assert!(rt.find(&heart).is_none());
+}
+
+#[test]
+fn downloads_have_a_side_for_each() {
+    let mut rt = open("downloads");
+    let tab = rt.find("downloads-tab-Manga");
+    press(&mut rt, "downloads-tab-Anime");
+    assert_eq!(rt.find("downloads-tab-Manga"), tab, "the tabs stay where they are");
+
+    let mut rt = open("downloads-anime");
+    press(&mut rt, "retry-failed");
+    assert_eq!(crate::episodes::tally(&rt.state.anime.jobs), [1, 2, 0, 1]);
+    press(&mut rt, "clear-done");
+    press(&mut rt, "cancel-all");
+    assert!(rt.state.anime.jobs.is_empty());
+    press(&mut rt, "stored-anime-301");
+    assert!(rt.state.anime.unfolded.is_empty());
+    press(&mut rt, "delete-all");
+    assert!(rt.state.confirm.is_some(), "deleting all of an anime asks first");
+    press(&mut rt, "confirm-no");
+    press(&mut rt, "stored-anime-301");
+    press(&mut rt, "kept-301-2-Sub");
+    assert_eq!(rt.state.screen, Screen::Watch);
+}

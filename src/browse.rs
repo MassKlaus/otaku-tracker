@@ -40,6 +40,14 @@ pub struct Feed {
     pub option_edit: Option<(String, TextEdit)>,
 }
 
+/// A title from AniList on its way into the library: the sources are asked which of them has it.
+pub struct Adding {
+    pub title: Title,
+    asked: usize,
+    answered: usize,
+    matches: Vec<Match>,
+}
+
 /// What one source said to a search.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hits {
@@ -271,6 +279,86 @@ impl State {
         self.open_series(id);
     }
 
+    /// Adds a series that was found on a source to the library, and reads its chapters.
+    pub fn keep_found(&mut self, manga: Manga) {
+        let id = self.remember(manga);
+        if self.record(id).is_some_and(|r| !r.in_library) {
+            self.toggle_library(id);
+        }
+        if self.record(id).is_some_and(|r| r.manga.chapters.is_empty()) {
+            self.load_series(id);
+        }
+    }
+
+    /// Whether a series of the library goes by a title from AniList.
+    pub fn has_title(&self, title: &Title) -> bool {
+        let same = |name: &String| title.names.iter().any(|n| n.eq_ignore_ascii_case(name));
+        let mut kept = self.records.values().filter(|r| r.in_library);
+        kept.any(|r| same(&r.manga.title) || r.manga.alt_titles.iter().any(same))
+    }
+
+    /// Adds a title from AniList to the library, from the best of the sources that have it.
+    pub fn keep_title(&mut self, title: Title) {
+        if self.adding.iter().any(|a| a.title.id == title.id) {
+            return;
+        }
+        let names = self.searched_sources(false);
+        if self.engine != Engine::Ready || names.is_empty() {
+            self.say("The sources are still starting. Try again in a moment");
+            return;
+        }
+        self.say(format!("Looking for {} on your sources", title.title));
+        let id = title.id;
+        let ours = Manga { title: title.title.clone(), alt_titles: title.names.clone(), ..Default::default() };
+        self.adding.push(Adding { title, asked: names.len(), answered: 0, matches: Vec::new() });
+        let words = search_words(&ours, None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let gone = Arc::clone(&cancel);
+        self.ask_sources(
+            names,
+            cancel,
+            move |b, source| same_on(b, source, &ours, &words, &gone),
+            move |s, source, answer| s.title_answered(id, &source, answer),
+        );
+    }
+
+    fn title_answered(&mut self, id: i64, source: &str, answer: Result<Option<Match>, Trouble>) {
+        self.note_health(source, answer.as_ref().err());
+        let adult = self.shows_adult(source);
+        let found = answer.ok().flatten().filter(|m| adult || !m.manga.nsfw).map(|m| {
+            let foreign = self.is_foreign(&m.manga);
+            m.counted(&self.settings.languages, foreign)
+        });
+        let Some(at) = self.adding.iter().position(|a| a.title.id == id) else { return };
+        let adding = &mut self.adding[at];
+        adding.answered += 1;
+        adding.matches.extend(found.filter(|m| m.chapters > 0 && !m.foreign));
+        if adding.answered < adding.asked {
+            return;
+        }
+        let mut adding = self.adding.remove(at);
+        adding.matches.sort_by(Match::rank);
+        let Some(best) = adding.matches.into_iter().next() else {
+            self.say(format!("None of your sources has {}. Press its cover to search yourself", adding.title.title));
+            return;
+        };
+        let mut manga = best.manga;
+        // Its other names are how it is known again where AniList shows it.
+        let new: Vec<String> =
+            adding.title.names.into_iter().filter(|n| !manga.alt_titles.contains(n)).collect();
+        manga.alt_titles.extend(new);
+        let source = self.source_title(&manga.source);
+        let name = manga.title.clone();
+        let id = self.remember(manga.clone());
+        if let Some(record) = self.records.get_mut(&id) {
+            record.absorb(manga, now_ms());
+        }
+        if self.record(id).is_some_and(|r| !r.in_library) {
+            self.toggle_library(id);
+        }
+        self.say(format!("Added {name} from {source} to your library"));
+    }
+
     // --- all sources ---------------------------------------------------------------------------
 
     /// The sources a search goes to: the pinned ones, or all that are shown.
@@ -459,29 +547,7 @@ impl State {
         self.ask_sources(
             names,
             cancel,
-            move |b, source| {
-                let mut trouble = None;
-                for words in &words {
-                    if gone.load(Ordering::Relaxed) {
-                        return Err(Trouble::cancelled());
-                    }
-                    let query = Query { text: words.clone(), ..Default::default() };
-                    match b.list(source, &query, 0) {
-                        Ok(listing) => {
-                            if let Some(found) = closest(&manga, listing.items) {
-                                // Its chapters say whether it is worth switching to.
-                                let full = b.details(&found.manga).unwrap_or(found.manga);
-                                return Ok(Some(Match::new(full, found.likeness)));
-                            }
-                        }
-                        Err(e) => {
-                            trouble = Some(e);
-                            break;
-                        }
-                    }
-                }
-                trouble.map_or(Ok(None), Err)
-            },
+            move |b, source| same_on(b, source, &manga, &words, &gone),
             move |s, source, answer| {
                 s.note_health(&source, answer.as_ref().err());
                 let answer = answer.map(|found| {
@@ -542,6 +608,28 @@ impl Feed {
     }
 }
 
+/// Looks for a series on one source, with its chapters, by each of some names.
+fn same_on(
+    b: &Bridge,
+    source: &str,
+    ours: &Manga,
+    words: &[String],
+    gone: &AtomicBool,
+) -> Result<Option<Match>, Trouble> {
+    for words in words {
+        if gone.load(Ordering::Relaxed) {
+            return Err(Trouble::cancelled());
+        }
+        let query = Query { text: words.clone(), ..Default::default() };
+        if let Some(found) = closest(ours, b.list(source, &query, 0)?.items) {
+            // Its chapters say whether it is worth switching to.
+            let full = b.details(&found.manga).unwrap_or(found.manga);
+            return Ok(Some(Match::new(full, found.likeness)));
+        }
+    }
+    Ok(None)
+}
+
 /// What to search a site for: the title as it is here, then the name most other sites use.
 fn search_words(manga: &Manga, other_name: Option<&str>) -> Vec<String> {
     let mut words = vec![manga.title.clone()];
@@ -588,6 +676,25 @@ mod tests {
     fn the_typed_title_comes_first() {
         let items = vec![manga(1, "Solo Max Level Newbie"), manga(2, "Solo Leveling")];
         assert_eq!(best_first("solo leveling", items)[0].id, 2);
+    }
+
+    #[test]
+    fn a_title_is_added_from_the_best_source_that_has_it() {
+        let title = Title { id: 5, title: "Solo".into(), names: vec!["Solo".into(), "Alone".into()], ..Default::default() };
+        let with = |id, n: i64| {
+            let chapters = (1..=n).map(|c| Chapter { id: c, number: c as f64, ..Default::default() }).collect();
+            Ok(Some(Match::new(Manga { chapters, ..manga(id, "Alone") }, 1.0)))
+        };
+        let mut s = State::empty();
+        s.adding.push(Adding { title: title.clone(), asked: 3, answered: 0, matches: Vec::new() });
+        s.title_answered(5, "S1", with(1, 10));
+        s.title_answered(5, "S2", with(2, 30));
+        assert!(!s.has_title(&title), "all sources are heard first");
+        s.title_answered(5, "S3", Ok(None));
+        assert!(s.adding.is_empty() && s.has_title(&title));
+        let added = s.record(2).unwrap();
+        assert!(added.in_library && added.manga.chapters.len() == 30 && added.fresh.is_empty());
+        assert!(s.record(1).is_none());
     }
 
     #[test]

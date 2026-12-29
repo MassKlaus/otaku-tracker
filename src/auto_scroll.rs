@@ -31,16 +31,20 @@ pub struct Auto {
 
 /// Run by the window for every frame while it is on.
 pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
-    if s.auto.is_none() {
-        return false;
+    let mut moved = false;
+    if s.watching.is_some() {
+        moved |= s.watch_poll(clock, tx);
     }
-    let moved = s.auto_step(clock);
-    if moved {
+    if s.auto.is_none() {
+        return moved;
+    }
+    let auto_moved = s.auto_step(clock);
+    if auto_moved {
         tx.instant();
     }
     let paused = s.reader_bars;
     tx.wake_after(if paused { Duration::from_millis(100) } else { Duration::ZERO });
-    moved
+    moved || auto_moved
 }
 
 impl State {
@@ -128,7 +132,7 @@ impl State {
 
 /// Keeps the screen from going dark while nobody touches anything.
 #[cfg(all(windows, not(test)))]
-fn stay_awake() {
+pub(crate) fn stay_awake() {
     #[link(name = "kernel32")]
     extern "system" {
         fn SetThreadExecutionState(flags: u32) -> u32;
@@ -139,7 +143,7 @@ fn stay_awake() {
 }
 
 #[cfg(not(all(windows, not(test))))]
-fn stay_awake() {}
+pub(crate) fn stay_awake() {}
 
 #[cfg(test)]
 mod tests {

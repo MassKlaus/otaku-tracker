@@ -17,6 +17,7 @@ mod cache;
 mod categories;
 mod debug;
 mod download;
+mod episodes;
 mod fetch;
 mod genres;
 #[cfg(windows)]
@@ -26,6 +27,7 @@ mod import;
 mod library;
 mod marks;
 mod migrate;
+mod miruro;
 mod model;
 mod music;
 mod picture;
@@ -39,6 +41,7 @@ mod suggest;
 #[cfg(test)]
 mod testing;
 mod ui;
+mod video;
 
 use rune::AppSpec;
 

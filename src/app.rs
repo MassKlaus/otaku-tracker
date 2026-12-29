@@ -9,7 +9,7 @@ use std::time::Duration;
 use rune::{AppHandle, TextEdit, Tx};
 
 use crate::anilist::{self, Medium, Title};
-use crate::anime::Anime;
+use crate::anime::{Anime, Watching};
 use crate::bridge::{Bridge, Plugins, Trouble};
 use crate::browse::{Alternatives, Feed, Search};
 use crate::cache::{self, CacheSnapshot};
@@ -24,7 +24,7 @@ use crate::genres::Tagging;
 use crate::auto_scroll::Auto;
 use crate::marks::Noting;
 use crate::reader::Reading;
-use crate::settings::Settings;
+use crate::settings::{Side, Settings};
 use crate::stats::Log;
 use crate::store::{self, Record, Shelf, Store};
 use crate::suggest::Suggestions;
@@ -53,6 +53,8 @@ pub enum Screen {
     /// An anime, by its AniList id.
     Title(i64),
     Reader,
+    /// Built-in anime video player.
+    Watch,
 }
 
 /// The process that reads the sources.
@@ -82,6 +84,8 @@ pub struct Confirm {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     DeleteDownloads(Vec<String>),
+    /// Episodes of an anime.
+    DeleteEpisodes(i64, Vec<(String, crate::miruro::AudioMode)>),
     ClearHistory,
     InstallPlugin,
     RemovePlugin(String),
@@ -155,6 +159,8 @@ pub struct State {
 
     /// Series whose downloaded chapters are listed on the downloads screen.
     pub unfolded: HashSet<i64>,
+    /// Titles from AniList that a source is being looked for, to add them to the library.
+    pub adding: Vec<crate::browse::Adding>,
     /// What people read right now, for the home screen.
     pub popular: Vec<Title>,
     pub suggestions: Suggestions,
@@ -175,6 +181,8 @@ pub struct State {
     pub strip_height: Cell<f32>,
 
     pub anime: Anime,
+    pub watching: Option<Watching>,
+    pub watch_bars: bool,
     pub music: Music,
     next_id: u64,
 }
@@ -206,6 +214,9 @@ impl State {
         s.back_up_if_due();
         s.start_engine();
         s.rescan_cache();
+        if s.settings.home == Side::Anime {
+            s.load_trending();
+        }
         s.task(
             |_| anilist::trending(Medium::Manga),
             |s, answer| s.popular = answer.unwrap_or_default(),
@@ -281,6 +292,7 @@ impl State {
             scanning: false,
             scan_again: false,
             unfolded: HashSet::new(),
+            adding: Vec::new(),
             popular: Vec::new(),
             suggestions: Suggestions::default(),
             suggesting: false,
@@ -294,6 +306,8 @@ impl State {
             strip_max: Cell::new(0.0),
             strip_height: Cell::new(700.0),
             anime,
+            watching: None,
+            watch_bars: true,
             music,
             next_id: 0,
         }
@@ -327,8 +341,8 @@ impl State {
             return;
         }
         let from = std::mem::replace(&mut self.screen, to);
-        // The reader is left by closing it, never gone back to.
-        if from != Screen::Reader {
+        // The reader and video player are left by closing them, never gone back to.
+        if from != Screen::Reader && from != Screen::Watch {
             self.trail.push(from);
             if self.trail.len() > 50 {
                 self.trail.remove(0);
@@ -337,8 +351,25 @@ impl State {
         self.arrived();
     }
 
+    /// Turns the home screen to its manga or its anime side.
+    pub fn show_home(&mut self, tab: Side) {
+        self.settings.home = tab;
+        self.save_settings();
+        if tab == Side::Anime {
+            self.load_trending();
+        }
+    }
+
+    pub fn show_downloads(&mut self, side: Side) {
+        self.settings.downloads = side;
+        self.save_settings();
+    }
+
     /// Opens one of the main screens, with nothing behind it.
     pub fn tab(&mut self, to: Screen) {
+        if self.screen == Screen::Watch {
+            self.close_watch();
+        }
         self.trail.clear();
         self.screen = to;
         self.arrived();
@@ -358,6 +389,7 @@ impl State {
         let Some(confirm) = self.confirm.take() else { return };
         match confirm.act {
             Act::DeleteDownloads(keys) => self.delete_downloads(keys),
+            Act::DeleteEpisodes(id, episodes) => self.delete_episodes(id, episodes),
             Act::ClearHistory => {
                 let ids: Vec<i64> = self.history().iter().map(|r| r.manga.id).collect();
                 ids.into_iter().for_each(|id| self.forget_place(id));
@@ -379,21 +411,30 @@ impl State {
             self.close_reader();
             return;
         }
+        if self.screen == Screen::Watch {
+            self.close_watch();
+            return;
+        }
         if let Some(screen) = self.trail.pop() {
             self.screen = screen;
             self.arrived();
         }
     }
 
-    fn arrived(&mut self) {
+    pub(crate) fn arrived(&mut self) {
         self.settle_name();
         self.menu = None;
         self.noting = None;
         self.picker = None;
         self.selection = None;
         match &self.screen {
-            Screen::Downloads | Screen::Settings => self.rescan_cache(),
+            Screen::Downloads => {
+                self.rescan_cache();
+                self.rescan_episodes();
+            }
+            Screen::Settings => self.rescan_cache(),
             Screen::Anime => self.load_trending(),
+            Screen::Home if self.settings.home == Side::Anime => self.load_trending(),
             Screen::Browse => self.suggest_if_due(),
             _ => {}
         }
@@ -585,6 +626,7 @@ impl State {
     /// Writes what has only been kept in memory, before the app ends.
     pub fn close(&mut self) {
         self.record_place();
+        self.close_watch();
         self.close_music();
         self.save_queue();
         self.save_log();

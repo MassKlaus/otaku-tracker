@@ -7,10 +7,10 @@ use rune::{Cx, El, GrowthSpec, Tx, col, el, row};
 use rune_kit::{Kit, Select, Switch, TextInput};
 
 use super::{
-    Card, EDGE, busy, button, card, chip, columns, cover, empty, facts, field, found, grid, header, home,
+    Card, EDGE, busy, button, card, chip, columns, corner, cover, empty, facts, field, found, grid, header, home,
     icon_button, icons, open_link, primary, quiet, room, scroll, section, site_icon, trouble, words,
 };
-use crate::anilist::Medium;
+use crate::anilist::{Medium, Title};
 use crate::app::{Engine, Screen, State};
 use crate::browse::{Feed, Hits, Match, Search};
 use crate::library::count;
@@ -247,11 +247,9 @@ fn suggested(s: &State, k: &Kit, width: f32) -> Option<El> {
             .on_press(move |s: &mut State| s.hide_suggestion(id))
             .build(k)
             .key(format!("not-for-me-{id}"));
-        title_card(s, k, size, "for-you", &suggestion.title, &format!("Like {}", suggestion.because))
+        let about = format!("Like {}", suggestion.because);
+        title_card_with(s, k, size, "for-you", &suggestion.title, &about, Some(hide))
             .help(format!("Because you read {}", suggestion.because))
-            .child(
-                el().pin(None, Some(6.0), Some(6.0), None).radius(8.0).fill(rune::Color::BLACK.alpha(0.6)).child(hide),
-            )
     });
     let again = rune_kit::Button::new(if s.suggesting { "Looking…" } else { "Look again" })
         .disabled(s.suggesting)
@@ -272,21 +270,7 @@ fn suggested(s: &State, k: &Kit, width: f32) -> Option<El> {
 fn popular(s: &State, k: &Kit, width: f32) -> El {
     let (across, size) = columns(width);
     let cards = s.popular.iter().take(across * 2).map(|title| {
-        let open = title.clone();
-        card(
-            s,
-            k,
-            size,
-            Card {
-                key: format!("popular-{}", title.id),
-                source: "",
-                cover: &title.cover,
-                title: &title.title,
-                about: facts([title.kind_label(), title.status_label()]),
-                ..Default::default()
-            },
-        )
-        .on_press(move |s: &mut State| s.open_title(open.clone()))
+        title_card(s, k, size, "popular", title, &facts([title.kind_label(), title.status_label()]))
     });
     home::shelf(k, "Popular right now", None, cards.collect())
 }
@@ -829,30 +813,60 @@ pub fn relation_label(how: &str) -> &'static str {
     }
 }
 
-/// A title from AniList, which opens its page or a search for it.
-pub fn title_card(
+/// A title from AniList, which opens its page or a search for it. A heart adds it right away: an
+/// anime to the list, anything else to the library.
+pub fn title_card(s: &State, k: &Kit, width: f32, prefix: &str, title: &Title, about: &str) -> El {
+    title_card_with(s, k, width, prefix, title, about, None)
+}
+
+/// The same with another button in the corner.
+fn title_card_with(
     s: &State,
     k: &Kit,
     width: f32,
     prefix: &str,
-    title: &crate::anilist::Title,
+    title: &Title,
     about: &str,
+    more: Option<El>,
 ) -> El {
-    let open = title.clone();
+    let (open, keep, id) = (title.clone(), title.clone(), title.id);
+    let anime = title.medium == Medium::Anime;
+    let badge = if anime {
+        s.anime.entry(id).map(|w| w.state.label().to_string())
+    } else {
+        s.has_title(title).then(|| "In library".to_string())
+    };
+    let add = if s.adding.iter().any(|a| a.title.id == id) {
+        Some(el().size(24.0, 24.0).center().child(rune_kit::Spinner::new().size(13.0).build(k)))
+    } else {
+        badge.is_none().then(|| {
+            icon_button(&icons::HEART, if anime { "Add to your list" } else { "Add to your library" })
+                .on_press(move |s: &mut State| {
+                    if anime {
+                        s.plan_anime(keep.clone());
+                    } else {
+                        s.keep_title(keep.clone());
+                    }
+                })
+                .build(k)
+                .key(format!("{prefix}-add-{id}"))
+        })
+    };
     card(
         s,
         k,
         width,
         Card {
-            key: format!("{prefix}-{}", title.id),
-            source: "",
+            key: format!("{prefix}-{id}"),
             cover: &title.cover,
             title: &title.title,
             about: about.to_string(),
+            badge,
             ..Default::default()
         },
     )
     .on_press(move |s: &mut State| s.open_title(open.clone()))
+    .child(corner(add.into_iter().chain(more).collect()))
 }
 
 fn match_row(s: &State, k: &Kit, from: i64, ours: f64, m: &Match) -> El {

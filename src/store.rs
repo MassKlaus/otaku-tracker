@@ -272,7 +272,7 @@ impl Record {
             self.manga.chapters.iter().map(|c| (c.branch.clone(), c.real_number())).collect();
         self.manga.refresh(manga);
         self.fetched = now;
-        if known.is_empty() || !self.in_library {
+        if known.is_empty() || !(self.in_library || self.last.is_some()) {
             return 0;
         }
         let branch = self.branch();
