@@ -93,7 +93,7 @@ pwsh scripts/build.ps1 -Runtime   # puts a small Java of its own next to the app
 cd bridge; gradle shadowJar; cd ..   # the source engine, once and after changing it
 cargo run
 cargo test
-cargo run -- --snap demo/home.png --scene home   # draws a screen without a window
+cargo run -- --snap home.png --scene home   # draws a screen without a window
 ```
 
 The scenes are listed in `src/scenes.rs`. They are made up, so they need no network.
