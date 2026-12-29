@@ -11,7 +11,7 @@ use crate::app::{Screen, State};
 use crate::audio::{EXTENSIONS, Sound};
 use crate::genres::{self, Of, Tagging};
 use crate::library::count;
-use crate::music::{Kind, Playlist, SILENCE, TONES};
+use crate::music::{Follow, Kind, Playlist, SILENCE, TONES};
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.music.picking {
@@ -370,32 +370,6 @@ fn settings(s: &State, k: &Kit, list: &Playlist) -> El {
                         .child(blend),
                 ),
         )
-        .child(
-            card()
-                .child(section(k, "All playlists"))
-                .child(switch(
-                    k,
-                    "with-reading",
-                    "Start with a chapter",
-                    "And stop when it is closed.",
-                    s.music.saved.with_reading,
-                    |s| {
-                        s.music.saved.with_reading = !s.music.saved.with_reading;
-                        s.save_music();
-                    },
-                ))
-                .child(switch(
-                    k,
-                    "keeps-on",
-                    "Keep playing after reading",
-                    "Goes on in the rest of the app.",
-                    s.music.saved.keeps_on,
-                    |s| {
-                        s.music.saved.keeps_on = !s.music.saved.keeps_on;
-                        s.save_music();
-                    },
-                )),
-        )
 }
 
 fn songs(s: &State, k: &Kit, list: &Playlist) -> El {
@@ -673,82 +647,48 @@ fn pick_row(s: &State, k: &Kit, list: u64, series: i64) -> El {
     whole
 }
 
-/// The controls that float over every screen while there is a song, or the button they fold into.
+/// The button that floats over the app: it stops the music, and a second press goes on with it.
 pub fn floating(s: &State, k: &Kit) -> Option<El> {
-    let now = s.music.now.as_ref()?;
-    let reading = s.screen == Screen::Reader;
-    if s.screen == Screen::Music || (reading && s.reader_bars && s.layouts) || (reading && s.reader_bars && s.music.panel) {
+    let reading = s.reading.as_ref().filter(|_| s.screen == Screen::Reader);
+    // While reading it is there before anything played, when the series has something to play.
+    let ready = reading.and_then(|r| s.music_of(r.series)).is_some_and(|id| id != SILENCE);
+    let covered = reading.is_some() && s.reader_bars && (s.layouts || s.music.panel);
+    if s.screen == Screen::Music || covered || (s.music.now.is_none() && !ready) {
         return None;
     }
-    let ink = if s.music.playing { k.c.icon_accent } else { k.c.icon_muted };
-    let place = row()
-        .key("floating-music")
-        .pin(None, None, Some(18.0), Some(if reading && s.reader_bars { 76.0 } else { 18.0 }))
-        .items_center()
-        .fill(k.c.surface_base)
-        .border(1.0, k.c.border_muted)
-        .shadow(6.0, 24.0, rune::Color::BLACK.alpha(0.35))
-        .hit();
-    let fold = |s: &mut State| {
-        s.music.saved.folded = !s.music.saved.folded;
-        s.save_music();
+    let (icon, label, ink) = match s.music.playing {
+        true => (&icons::PAUSE, "Pause the music", k.c.icon_accent),
+        false => (&icons::PLAY, "Play the music", k.c.icon_muted),
     };
-    let (title, artist) = s.music.title(&now.song);
-    if s.music.saved.folded {
-        return Some(
-            place
-                .size(44.0, 44.0)
-                .radius(22.0)
-                .center()
-                .role("button")
-                .label("Show the music controls")
-                .help(title)
-                .focusable(true)
-                .on_press(fold)
-                .child(rune::icon(&icons::MUSIC, 18.0).color(ink)),
-        );
-    }
-    let list = s.music.playlist(now.playlist).map_or("", |p| p.name.as_str());
-    let open = row()
-        .key("floating-open")
-        .role("button")
-        .label("Open the music")
-        .focusable(true)
-        .w(180.0)
-        .h(44.0)
-        .px(8.0)
-        .gap(10.0)
-        .radius(9.0)
-        .items_center()
-        .hover(k.c.hover)
-        .on_press(|s: &mut State| {
-            if s.screen == Screen::Reader {
-                s.reader_bars = true;
-                s.music.panel = true;
-            } else {
-                s.show_music();
-            }
-        })
-        .child(rune::icon(&icons::MUSIC, 16.0).color(ink))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(words(title, 13.0, 600.0, k.c.text_base).truncate())
-                .child(quiet(k, if artist.is_empty() { list.to_string() } else { artist }).truncate()),
-        );
+    let help = s.music.now.as_ref().map_or(label.to_string(), |now| s.music.title(&now.song).0);
     Some(
-        place
-            .h(56.0)
-            .px(8.0)
-            .gap(8.0)
-            .radius(15.0)
-            .child(open)
-            .child(buttons(s, k))
-            .child(volume(s, k).w(112.0))
-            .child(tool(k, "floating-fold", &icons::MINUS, "Make it small", fold)),
+        row()
+            .key("floating-music")
+            .pin(None, None, Some(18.0), Some(if reading.is_some() && s.reader_bars { 76.0 } else { 18.0 }))
+            .size(44.0, 44.0)
+            .radius(22.0)
+            .center()
+            .fill(k.c.surface_base)
+            .border(1.0, k.c.border_muted)
+            .shadow(6.0, 24.0, rune::Color::BLACK.alpha(0.35))
+            .hit()
+            .role("button")
+            .label(label)
+            .help(help)
+            .focusable(true)
+            .on_press(State::toggle_music)
+            .child(rune::icon(icon, 18.0).color(ink)),
     )
+}
+
+/// What music does by itself around a chapter, for every playlist.
+pub fn follow(s: &State, k: &Kit) -> El {
+    SegmentedControl::new(&Follow::LABELS, Follow::ALL.iter().position(|f| *f == s.follow()))
+        .label("Music with a chapter")
+        .fit()
+        .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.set_follow(Follow::ALL[i]))
+        .build(k)
+        .key("music-follow")
 }
 
 /// The panel in the reader: the song, and what this series is read to.
@@ -756,7 +696,7 @@ pub fn panel(s: &State, k: &Kit, series: i64) -> El {
     let whole = col()
         .key("music-panel")
         .pin(None, Some(66.0), Some(14.0), None)
-        .w(340.0)
+        .w(380.0)
         .padding(16.0)
         .gap(12.0)
         .radius(13.0)
@@ -784,6 +724,10 @@ pub fn panel(s: &State, k: &Kit, series: i64) -> El {
         .child(playing(s, k))
         .child(row().w_full().child(progress(s, k)))
         .child(row().w_full().gap(14.0).items_center().child(buttons(s, k)).child(volume(s, k).grow(1.0)))
+        .child(el().w_full().h(1.0).fill(k.c.border_muted))
+        .child(quiet(k, "With every chapter"))
+        .child(follow(s, k))
+        .child(quiet(k, s.follow().about()).wrap())
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(quiet(k, "This series is read to"))
         .child(row().w_full().flex_wrap().gaps(6.0, 6.0).children(chips.collect::<Vec<_>>()))

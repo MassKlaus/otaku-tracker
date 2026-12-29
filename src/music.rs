@@ -80,8 +80,27 @@ pub struct Saved {
     pub with_reading: bool,
     /// Doesn't stop when a chapter is closed.
     pub keeps_on: bool,
-    /// The floating controls are only a small button.
-    pub folded: bool,
+}
+
+/// What music does by itself when a chapter is opened and closed, whatever the playlist.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Follow {
+    StartAndStop,
+    Start,
+    Never,
+}
+
+impl Follow {
+    pub const ALL: [Follow; 3] = [Follow::StartAndStop, Follow::Start, Follow::Never];
+    pub const LABELS: [&'static str; 3] = ["Start and stop", "Only start", "Neither"];
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Follow::StartAndStop => "Starts with a chapter, stops when you close it.",
+            Follow::Start => "Starts with a chapter, then keeps playing.",
+            Follow::Never => "Plays and stops only when you press.",
+        }
+    }
 }
 
 impl Default for Saved {
@@ -92,7 +111,6 @@ impl Default for Saved {
             volume: 0.7,
             with_reading: true,
             keeps_on: false,
-            folded: false,
         }
     }
 }
@@ -332,6 +350,20 @@ impl State {
         }
     }
 
+    pub fn follow(&self) -> Follow {
+        match (self.music.saved.with_reading, self.music.saved.keeps_on) {
+            (true, false) => Follow::StartAndStop,
+            (true, true) => Follow::Start,
+            (false, _) => Follow::Never,
+        }
+    }
+
+    pub fn set_follow(&mut self, follow: Follow) {
+        self.music.saved.with_reading = follow != Follow::Never;
+        self.music.saved.keeps_on = follow == Follow::Start;
+        self.save_music();
+    }
+
     // --- playing -------------------------------------------------------------------------------
 
     /// Goes on with a playlist where it was left.
@@ -414,8 +446,9 @@ impl State {
             self.music.held = self.reading.is_some();
             return;
         }
-        self.music.held = false;
-        let reading = self.reading.as_ref().map(|r| r.series);
+        // What was stopped here goes on, even when this series would play something else.
+        let held = std::mem::take(&mut self.music.held);
+        let reading = self.reading.as_ref().filter(|_| !held || self.music.now.is_none()).map(|r| r.series);
         let wanted = reading.and_then(|id| self.music_of(id)).filter(|id| *id != SILENCE);
         let first = || self.music.open.or_else(|| self.music.saved.playlists.first().map(|p| p.id));
         let on = self.music.now.as_ref().map(|now| now.playlist);
@@ -766,9 +799,20 @@ mod tests {
         s.close_reader();
         read(&mut s, 1);
         assert_eq!(on(&s), Some((1, "a")));
-        s.music.saved.keeps_on = true;
+        s.set_follow(Follow::Start);
         s.close_reader();
         assert_eq!(on(&s), Some((1, "a")));
+        s.toggle_music();
+        s.set_follow(Follow::Never);
+        read(&mut s, 1);
+        assert_eq!(on(&s), None, "it waits to be asked");
+        s.toggle_music();
+        s.close_reader();
+        assert_eq!(on(&s), Some((1, "a")), "and isn't stopped either");
+        Follow::ALL.into_iter().for_each(|follow| {
+            s.set_follow(follow);
+            assert_eq!(s.follow(), follow);
+        });
     }
 
     #[test]

@@ -303,18 +303,17 @@ fn a_playlist_gets_its_series() {
 
 #[test]
 fn music_is_controlled_from_any_screen() {
-    let mut rt = open("floating");
-    press(&mut rt, "song-play");
-    assert!(!rt.state.music.playing);
-    press(&mut rt, "floating-fold");
-    assert!(rt.state.music.saved.folded);
-    press(&mut rt, "floating-music");
-    assert!(!rt.state.music.saved.folded);
-    press(&mut rt, "floating-open");
-    assert_eq!(rt.state.screen, Screen::Music);
-    let mut rt = open("floating-reader");
-    press(&mut rt, "floating-open");
-    assert!(rt.state.music.panel && rt.state.reader_bars);
+    for scene in ["floating", "floating-reader"] {
+        let mut rt = open(scene);
+        let (screen, bars) = (rt.state.screen.clone(), rt.state.reader_bars);
+        let song = rt.state.music.now.clone();
+        press(&mut rt, "floating-music");
+        assert!(!rt.state.music.playing);
+        press(&mut rt, "floating-music");
+        assert!(rt.state.music.playing);
+        assert_eq!(rt.state.music.now.as_ref().map(|n| &n.song), song.as_ref().map(|n| &n.song));
+        assert!(!rt.state.music.panel && rt.state.reader_bars == bars && rt.state.screen == screen);
+    }
 }
 
 #[test]

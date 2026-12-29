@@ -37,6 +37,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                 }),
             ],
         ))
+        .child(group(k, "Music", vec![line(k, "With a chapter", s.follow().about(), super::music::follow(s, k))]))
         .child(group(
             k,
             "Downloads",
