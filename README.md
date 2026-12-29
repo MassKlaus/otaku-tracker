@@ -10,7 +10,7 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
 > (Claude), steered by a person who asked for things and tried them out. Expect rough edges, and read
 > the code before you rely on it.
 
-![A series and its chapters](demo/series.png)
+![Home, with the series you read](demo/home.png)
 
 ## What it does
 
@@ -55,7 +55,7 @@ Some sites ask for a browser check. You can open them in a browser, try another 
 
 | | |
 | --- | --- |
-| ![Home](demo/home.png) | ![Search results](demo/results.png) |
+| ![A series and its chapters](demo/series.png) | ![Search results](demo/results.png) |
 | ![The same series on other sources](demo/alternatives.png) | ![Downloads](demo/downloads.png) |
 | ![Music while you read](demo/music.png) | ![Anime](demo/anime.png) |
 
