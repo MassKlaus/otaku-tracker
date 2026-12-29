@@ -223,7 +223,49 @@ fn start(s: &State, k: &Kit, width: f32) -> El {
                 row().w_full().flex_wrap().gaps(12.0, 12.0).children(tiles.collect::<Vec<_>>())
             }),
     );
+    page = page.children(suggested(s, k, width));
     if s.popular.is_empty() { page } else { page.child(popular(s, k, width)) }
+}
+
+/// What people like who like what is read here.
+fn suggested(s: &State, k: &Kit, width: f32) -> Option<El> {
+    let list = &s.suggestions.list;
+    if list.is_empty() {
+        return s.suggesting.then(|| {
+            row()
+                .key("suggesting")
+                .gap(10.0)
+                .items_center()
+                .child(rune_kit::Spinner::new().size(14.0).build(k))
+                .child(quiet(k, "Looking for series like the ones you read…"))
+        });
+    }
+    let (across, size) = columns(width);
+    let cards = list.iter().take(across * 2).map(|suggestion| {
+        let id = suggestion.title.id;
+        let hide = icon_button(&icons::CLOSE, "Not for me")
+            .on_press(move |s: &mut State| s.hide_suggestion(id))
+            .build(k)
+            .key(format!("not-for-me-{id}"));
+        title_card(s, k, size, "for-you", &suggestion.title, &format!("Like {}", suggestion.because))
+            .help(format!("Because you read {}", suggestion.because))
+            .child(
+                el().pin(None, Some(6.0), Some(6.0), None).radius(8.0).fill(rune::Color::BLACK.alpha(0.6)).child(hide),
+            )
+    });
+    let again = rune_kit::Button::new(if s.suggesting { "Looking…" } else { "Look again" })
+        .disabled(s.suggesting)
+        .on_press(|s: &mut State| s.suggest(true))
+        .build(k)
+        .key("suggest-again");
+    let cards = row().w_full().flex_wrap().items_start().gaps(super::GAP, super::GAP).children(cards.collect::<Vec<_>>());
+    Some(
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(row().w_full().items_center().child(section(k, "Picked for you").grow(1.0)).child(again))
+            .child(cards),
+    )
 }
 
 /// What people read right now, on any source.

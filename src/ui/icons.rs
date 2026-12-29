@@ -50,5 +50,10 @@ icons! {
     PREVIOUS = r#"<path fill="currentColor" d="M12 3.6v8.8L5.6 8z"/><path d="M4 3.6v8.8"/>"#;
     NEXT = r#"<path fill="currentColor" d="M4 3.6v8.8L10.4 8z"/><path d="M12 3.6v8.8"/>"#;
     VOLUME = r#"<path d="M2.6 6.2h2.2L8 3.6v8.8L4.8 9.8H2.6zM10.4 6a2.8 2.8 0 0 1 0 4M12 4.2a5.3 5.3 0 0 1 0 7.6"/>"#;
+    MARK = r#"<path d="M4.4 2.8h7.2v10.4L8 10.4l-3.6 2.8z"/>"#;
+    MARKED = r#"<path fill="currentColor" d="M4.4 2.8h7.2v10.4L8 10.4l-3.6 2.8z"/>"#;
+    PENCIL = r#"<path d="m10.6 2.9 2.5 2.5-7.4 7.4-3.1.6.6-3.1zM9.1 4.4l2.5 2.5"/>"#;
+    AUTO = r#"<path d="M4.4 3.6 8 7.2l3.6-3.6M4.4 8.8 8 12.4l3.6-3.6"/>"#;
+    STATS = r#"<path d="M2.8 13.2h10.4M4.4 10.8V8M8 10.8V3.2M11.6 10.8V5.8"/>"#;
     PLUG = r#"<path d="M5.8 2.6V5M10.2 2.6V5M4 5.2h8v2.6a4 4 0 0 1-8 0zM8 11.9v1.6"/>"#;
 }

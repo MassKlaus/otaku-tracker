@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 
 use crate::cache;
+use crate::marks::Mark;
 use crate::model::{Chapter, Manga};
 
 #[cfg(test)]
@@ -197,6 +198,9 @@ pub struct Record {
     /// Where it was read to on a phone, until the chapters are known (see `import`).
     #[serde(default)]
     pub reached: Option<Place>,
+    /// Its bookmarks, the oldest first.
+    #[serde(default)]
+    pub marks: Vec<Mark>,
 }
 
 impl Record {
@@ -212,6 +216,7 @@ impl Record {
             || self.music.is_some()
             || !self.genres.is_empty()
             || !self.read.is_empty()
+            || !self.marks.is_empty()
     }
 
     pub fn branch(&self) -> String {

@@ -83,6 +83,11 @@ pub fn shown(genre: &str) -> String {
     letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
 }
 
+/// Whether a genre says how a series is made, not what it is about.
+pub fn is_form(genre: &str) -> bool {
+    FORMS.contains(&genre)
+}
+
 fn weight(genre: &str) -> u32 {
     match genre {
         g if FORMS.contains(&g) || BROAD.contains(&g) => 1,

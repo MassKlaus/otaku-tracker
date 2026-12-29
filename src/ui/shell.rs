@@ -40,6 +40,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             Screen::Anime => ui::anime::view(s, cx, k),
             Screen::Title(id) => ui::anime::title(s, cx, k, *id, &mut layer),
             Screen::History => ui::history::view(s, k),
+            Screen::Marks => ui::marks::view(s, cx, k),
+            Screen::Stats => ui::stats::view(s, cx, k),
             Screen::Downloads => ui::downloads::view(s, k),
             Screen::Music => ui::music::view(s, k, &mut layer),
             Screen::Settings => ui::settings::view(s, k),
@@ -73,6 +75,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(naming) = &s.naming {
         ui::library::naming(k, naming, &mut layer);
+    }
+    if let Some(noting) = &s.noting {
+        ui::marks::noting(k, noting, &mut layer);
     }
     if let Some(confirm) = &s.confirm {
         Dialog::new("confirm", confirm.title.clone())
@@ -114,12 +119,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// The tab a screen belongs to.
 fn tab_of(s: &State) -> Screen {
-    let main = |screen: &Screen| TABS.iter().any(|(.., tab)| tab == screen);
+    let main = |screen: &Screen| match screen {
+        Screen::Marks | Screen::Stats => Some(Screen::History),
+        screen => TABS.iter().any(|(.., tab)| tab == screen).then(|| screen.clone()),
+    };
     if matches!(s.screen, Screen::Source(_) | Screen::Sources) {
         return Screen::Browse;
     }
-    let root = std::iter::once(&s.screen).chain(s.trail.iter().rev()).find(|screen| main(screen));
-    root.cloned().unwrap_or(Screen::Home)
+    std::iter::once(&s.screen).chain(s.trail.iter().rev()).find_map(main).unwrap_or(Screen::Home)
 }
 
 fn navigation(s: &State, k: &Kit) -> El {
@@ -257,7 +264,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if s.screen == Screen::Reader && s.confirm.is_none() {
+    if s.screen == Screen::Reader && s.confirm.is_none() && s.noting.is_none() {
         return ui::reader::on_key(s, ev, tx);
     }
     match ev.key {

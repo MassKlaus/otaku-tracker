@@ -10,6 +10,9 @@ use crate::bridge::{Filters, Query, Trouble};
 use crate::browse::{Alternatives, Hits, Match, Search};
 use crate::cache::{self, CachedChapter, ChapterPage, now_ms};
 use crate::library::Picker;
+use crate::marks::Mark;
+use crate::stats::{Day, day_of};
+use crate::suggest::Suggestion;
 use crate::audio::SongInfo;
 use crate::music::{Kind, Playlist};
 use crate::model::{Chapter, Manga, SourceInfo, Tag};
@@ -35,6 +38,13 @@ pub const ALL: &[Scene] = &[
     ("anime", |s| at(s, Screen::Anime)),
     ("title", title),
     ("history", |s| at(s, Screen::History)),
+    ("marks", marks),
+    ("note", |s| {
+        marks(s);
+        s.open_note(1, 1);
+    }),
+    ("stats", |s| at(s, Screen::Stats)),
+    ("stats-new", |s| at_only(s, Screen::Stats)),
     ("downloads", downloads),
     ("confirm", confirm),
     ("music", music),
@@ -57,6 +67,13 @@ pub const ALL: &[Scene] = &[
     ("reader-music", reader_music),
     ("settings", |s| at(s, Screen::Settings)),
     ("reader", |s| reading(s, ReadMode::Webtoon)),
+    ("reader-auto", |s| {
+        reading(s, ReadMode::Webtoon);
+        s.toggle_mark();
+        s.toggle_auto();
+        s.note = None;
+        s.reader_bars = true;
+    }),
     ("reader-pairs", |s| reading(s, ReadMode::MangaPairs)),
     ("reader-spaced", |s| {
         reading(s, ReadMode::Spaced);
@@ -183,6 +200,16 @@ fn filled(s: &mut State) {
         s.records.insert(r.manga.id, r);
     }
     s.popular = (0..12).map(|n| a_title(100 + n, Medium::Manga)).collect();
+    let because = |n: usize| manga(n % 3).title;
+    s.suggestions.list = (0..12)
+        .map(|n| Suggestion { title: a_title(400 + n, Medium::Manga), because: because(n as usize) })
+        .collect();
+    s.suggestions.at = now_ms();
+    let today = day_of(now_ms());
+    for back in (0..80).filter(|n| n % 9 != 5) {
+        let chapters = (back * 7 % 5 + back % 3) as u32;
+        s.log.days.insert(today - back, Day { chapters, ms: u64::from(chapters) * 540_000 });
+    }
     s.anime.results = (0..14).map(|n| a_title(200 + n, Medium::Anime)).collect();
     s.anime.list = (0..4)
         .map(|n| Watched {
@@ -192,6 +219,28 @@ fn filled(s: &mut State) {
             at: now_ms() - n as u64,
         })
         .collect();
+}
+
+fn marks(s: &mut State) {
+    at(s, Screen::Marks);
+    for (n, note) in ["The harbour at night. Best page so far", "", "", "He knew all along!", ""].iter().enumerate() {
+        let record = s.records.get_mut(&(n as i64 % 3 + 1)).expect("the first series are there");
+        let chapter = record.manga.chapters[n * 2].clone();
+        record.marks.push(Mark {
+            id: n as u64 + 1,
+            chapter: chapter.id,
+            label: chapter.label(),
+            number: chapter.number,
+            page: n * 3,
+            within: 0.0,
+            note: (*note).into(),
+        });
+    }
+}
+
+fn at_only(s: &mut State, screen: Screen) {
+    s.engine = Engine::Ready;
+    s.screen = screen;
 }
 
 fn a_title(id: i64, medium: Medium) -> Title {

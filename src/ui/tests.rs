@@ -15,6 +15,7 @@ fn open(scene: &str) -> Runtime<State> {
     fill(&mut state);
     let mut rt = Runtime::new(state, ui::shell::view, SIZE, Env { system_dark: true, scale: 1.0 });
     rt.on_key = Some(ui::shell::on_key);
+    rt.poll = Some(crate::auto_scroll::poll);
     settle(&mut rt);
     rt
 }
@@ -105,6 +106,65 @@ fn a_wheel_moves_the_strip_and_a_press_brings_the_bars() {
     click(&mut rt, 620.0, 400.0);
     assert!(rt.state.reader_bars);
     assert!(rt.find("reader-back").is_some());
+}
+
+#[test]
+fn the_strip_moves_by_itself_until_it_is_pressed() {
+    let mut rt = open("reader");
+    let before = offset(&rt);
+    key(&mut rt, Key::Text("s".into()));
+    let after = offset(&rt);
+    // A second and a half at 70 points a second.
+    assert!((60.0..130.0).contains(&(after - before)), "moved by {}", after - before);
+    click(&mut rt, 620.0, 400.0);
+    assert!(rt.state.reader_bars && rt.state.auto.is_some());
+    let paused = offset(&rt);
+    settle(&mut rt);
+    assert_eq!(offset(&rt), paused);
+    press(&mut rt, "auto-faster");
+    assert_eq!(rt.state.auto_speed(), 5);
+    click(&mut rt, 620.0, 400.0);
+    assert!(offset(&rt) > paused, "it goes on when the bars go");
+    key(&mut rt, Key::Text("s".into()));
+    assert!(rt.state.auto.is_none());
+}
+
+#[test]
+fn a_bookmark_is_made_noted_and_opened() {
+    let mut rt = open("reader");
+    key(&mut rt, Key::Text("b".into()));
+    let mark = rt.state.mark_here().expect("it is bookmarked").id;
+    press(&mut rt, "reader-note");
+    rt.update(|s, _| s.noting.as_mut().unwrap().text = rune::TextEdit::new("Look at this"));
+    settle(&mut rt);
+    press(&mut rt, "note-save");
+    press(&mut rt, "reader-back");
+    press(&mut rt, "tab-history");
+    rt.update(|s, _| s.tab(Screen::Marks));
+    settle(&mut rt);
+    press(&mut rt, &format!("mark-{mark}"));
+    assert_eq!(rt.state.screen, Screen::Reader);
+    press(&mut rt, "reader-back");
+    assert_eq!(rt.state.screen, Screen::Marks);
+    press(&mut rt, &format!("mark-edit-{mark}"));
+    key(&mut rt, Key::Escape);
+    assert!(rt.state.noting.is_none() && rt.state.screen == Screen::Marks);
+    press(&mut rt, &format!("mark-edit-{mark}"));
+    press(&mut rt, "mark-remove");
+    press(&mut rt, "confirm-yes");
+    assert!(rt.state.marks().is_empty());
+}
+
+#[test]
+fn suggestions_are_searched_for_or_put_away() {
+    let mut rt = open("browse");
+    let ids: Vec<i64> = rt.state.suggestions.list.iter().map(|s| s.title.id).collect();
+    rt.update(|s, _| s.settings.pinned.clear());
+    settle(&mut rt);
+    press(&mut rt, &format!("not-for-me-{}", ids[0]));
+    assert!(rt.state.suggestions.hidden == [ids[0]] && rt.state.search.is_none());
+    press(&mut rt, &format!("for-you-{}", ids[1]));
+    assert!(rt.state.search.is_some());
 }
 
 #[test]

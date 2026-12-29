@@ -115,9 +115,21 @@ fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
             .build(k)
             .key(key)
     };
+    let here = s.mark_here().map(|m| (m.id, m.note.is_empty()));
+    let marked = here.is_some();
+    if let Some((mark, blank)) = here {
+        let series = reading.series;
+        bar = bar.child(
+            button(if blank { "Add a note" } else { "Your note" }, &icons::PENCIL)
+                .on_press(move |s: &mut State| s.open_note(series, mark))
+                .build(k)
+                .key("reader-note"),
+        );
+    }
     bar = bar
         .child(step("chapter-prev", "Previous", "Previous chapter (P)", -1))
         .child(step("chapter-next", "Next chapter", "Next chapter (N)", 1))
+        .child(tool(k, "reader-mark", if marked { &icons::MARKED } else { &icons::MARK }, "Bookmark this page (B)", State::toggle_mark))
         .child(tool(k, "reader-music", &icons::MUSIC, "Music (M to pause it)", |s| s.music.panel = !s.music.panel))
         .child(tool(k, "reader-reload", &icons::RELOAD, "Get this chapter again", State::reload_chapter));
     let url = &reading.chapter.url;
@@ -147,6 +159,7 @@ fn bottom_bar(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {
             ),
         )
         .child(slider(s, k, reading, strip))
+        .child(auto(s, k))
         .child(
             rune_kit::Button::new(s.mode().label())
                 .help("Change the layout")
@@ -185,6 +198,27 @@ fn bottom_bar(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {
                 .key("full-screen"),
         );
     panel(k, bar.key("reader-bottom"))
+}
+
+/// Turning the auto-scroll on and off, and its speed while it is on.
+fn auto(s: &State, k: &Kit) -> El {
+    let on = s.auto.is_some();
+    let label = if on { "Stop auto-scroll (S)" } else { "Auto-scroll (S)" };
+    let toggle = IconButton::new(&icons::AUTO)
+        .variant(if on { IconButtonVariant::Contrast } else { IconButtonVariant::Ghost })
+        .control_size(rune_kit::ControlSize::Large)
+        .label(label)
+        .help(label)
+        .on_press(State::toggle_auto)
+        .build(k)
+        .key("auto");
+    let all = row().items_center().child(toggle);
+    if !on {
+        return all;
+    }
+    all.child(tool(k, "auto-slower", &icons::MINUS, "Slower ([)", |s| s.step_auto_speed(-1)))
+        .child(row().w(20.0).justify_center().child(words(s.auto_speed().to_string(), 12.5, 560.0, k.c.text_base)))
+        .child(tool(k, "auto-faster", &icons::PLUS, "Faster (])", |s| s.step_auto_speed(1)))
 }
 
 /// The ways to lay out a chapter, to pick one for this series.
@@ -320,6 +354,8 @@ fn chapter_end(s: &State, k: &Kit) -> El {
 fn strip_view(s: &State, cx: &mut Cx<State>, k: &Kit, reading: &Reading, room: [f32; 2]) -> El {
     let native = reading.sizes.iter().map(|(w, _)| *w).find(|w| *w > 0).unwrap_or(800);
     let width = strip_width(s.settings.zoom, room[0], native, cx.env().scale);
+    // Moving slowly, a whole point at a time would be seen as steps.
+    let scale = cx.env().scale.max(0.5);
     let gap = if s.mode() == ReadMode::Spaced { GAP } else { 0.0 };
     reading.gap.set(gap);
     let pages: f32 = reading.sizes.iter().map(|size| display_height(size, width) + gap).sum();
@@ -379,7 +415,7 @@ fn strip_view(s: &State, cx: &mut Cx<State>, k: &Kit, reading: &Reading, room: [
             el().key(format!("strip-{}", reading.session))
                 .absolute(0.0, 0.0)
                 .size(room[0], pages + STRIP_END)
-                .offset(0.0, -offset.round())
+                .offset(0.0, -(offset * scale).round() / scale)
                 .offset_motion(Spring::new(0.2, 0.0))
                 .children(cells)
                 .child(end),
@@ -536,6 +572,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "p" | "P" => s.turn_chapter(-1),
             "f" | "F" => tx.toggle_full_screen(),
             "m" | "M" => s.toggle_music(),
+            "b" | "B" => s.toggle_mark(),
+            "s" | "S" => s.toggle_auto(),
+            "[" => s.step_auto_speed(-1),
+            "]" => s.step_auto_speed(1),
             "h" | "H" => s.reader_bars = !s.reader_bars,
             _ => return false,
         },

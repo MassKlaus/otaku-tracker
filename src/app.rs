@@ -21,9 +21,13 @@ use crate::music::{self, Music};
 use crate::backup::Saved;
 use crate::categories::Naming;
 use crate::genres::Tagging;
+use crate::auto_scroll::Auto;
+use crate::marks::Noting;
 use crate::reader::Reading;
 use crate::settings::Settings;
+use crate::stats::Log;
 use crate::store::{self, Record, Shelf, Store};
+use crate::suggest::Suggestions;
 use crate::{audio, debug, migrate};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +37,9 @@ pub enum Screen {
     Browse,
     Anime,
     History,
+    /// The bookmarks, which belong to the history as the statistics do.
+    Marks,
+    Stats,
     Downloads,
     Music,
     Settings,
@@ -80,6 +87,8 @@ pub enum Act {
     RemovePlugin(String),
     DeletePlaylist(u64),
     DeleteCategory(u64),
+    /// A series and its bookmark.
+    RemoveMark(i64, u64),
     Restore,
 }
 
@@ -124,6 +133,7 @@ pub struct State {
     pub picker: Option<Picker>,
     pub naming: Option<Naming>,
     pub tagging: Option<Tagging>,
+    pub noting: Option<Noting>,
     /// A backup that was read, waiting for a yes to take its place.
     pub restoring: Option<Saved>,
     /// The file name of the newest backup.
@@ -147,8 +157,15 @@ pub struct State {
     pub unfolded: HashSet<i64>,
     /// What people read right now, for the home screen.
     pub popular: Vec<Title>,
+    pub suggestions: Suggestions,
+    pub suggesting: bool,
 
     pub reading: Option<Reading>,
+    pub auto: Option<Auto>,
+    /// What was read on which day.
+    pub log: Log,
+    /// When the reader last moved through a chapter, or 0.
+    pub active_at: u64,
     /// The bars around the page being read.
     pub reader_bars: bool,
     /// The list of layouts is open in the reader.
@@ -183,6 +200,8 @@ impl State {
         }
         s.sources = store::load("sources.json").unwrap_or_default();
         s.health = store::load("health.json").unwrap_or_default();
+        s.log = store::load("log.json").unwrap_or_default();
+        s.suggestions = store::load("suggestions.json").unwrap_or_default();
         s.measure_songs();
         s.back_up_if_due();
         s.start_engine();
@@ -249,6 +268,7 @@ impl State {
             picker: None,
             naming: None,
             tagging: None,
+            noting: None,
             restoring: None,
             last_backup: None,
             selection: None,
@@ -262,7 +282,12 @@ impl State {
             scan_again: false,
             unfolded: HashSet::new(),
             popular: Vec::new(),
+            suggestions: Suggestions::default(),
+            suggesting: false,
             reading: None,
+            auto: None,
+            log: Log::default(),
+            active_at: 0,
             reader_bars: true,
             layouts: false,
             strip_width: Cell::new(700.0),
@@ -341,12 +366,13 @@ impl State {
             Act::RemovePlugin(id) => self.remove_plugin(id),
             Act::DeletePlaylist(id) => self.delete_playlist(id),
             Act::DeleteCategory(id) => self.delete_category(id),
+            Act::RemoveMark(series, mark) => self.remove_mark(series, mark),
             Act::Restore => self.restore(),
         }
     }
 
     pub fn back(&mut self) {
-        if self.confirm.take().is_some() || self.menu.take().is_some() || self.selection.take().is_some() {
+        if self.noting.take().is_some() || self.confirm.take().is_some() || self.menu.take().is_some() || self.selection.take().is_some() {
             return;
         }
         if self.screen == Screen::Reader {
@@ -362,11 +388,13 @@ impl State {
     fn arrived(&mut self) {
         self.settle_name();
         self.menu = None;
+        self.noting = None;
         self.picker = None;
         self.selection = None;
         match &self.screen {
             Screen::Downloads | Screen::Settings => self.rescan_cache(),
             Screen::Anime => self.load_trending(),
+            Screen::Browse => self.suggest_if_due(),
             _ => {}
         }
         if self.screen == Screen::Settings && self.plugins.is_none() {
@@ -559,6 +587,7 @@ impl State {
         self.record_place();
         self.close_music();
         self.save_queue();
+        self.save_log();
         self.store.save("health.json", &self.health);
         self.store.flush();
     }

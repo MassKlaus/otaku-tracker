@@ -7,11 +7,13 @@ pub mod history;
 pub mod home;
 pub mod icons;
 pub mod library;
+pub mod marks;
 pub mod music;
 pub mod reader;
 pub mod series;
 pub mod settings;
 pub mod shell;
+pub mod stats;
 #[cfg(test)]
 mod tests;
 

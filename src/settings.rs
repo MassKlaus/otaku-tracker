@@ -83,6 +83,8 @@ pub struct Settings {
     /// The layout a series opens in until another is picked for it.
     pub mode: ReadMode,
     pub zoom: Zoom,
+    /// How fast the auto-scroll is, from 1 on (see `auto_scroll::SPEEDS`).
+    pub scroll_speed: usize,
     #[serde(alias = "page_concurrency")]
     pub pages_at_once: usize,
     #[serde(alias = "chapter_concurrency")]
@@ -137,6 +139,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             mode: ReadMode::Webtoon,
             zoom: Zoom::default(),
+            scroll_speed: 4,
             pages_at_once: 4,
             chapters_at_once: 1,
             retries: 3,

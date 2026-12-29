@@ -20,6 +20,7 @@ const WORKERS: usize = 8;
 enum Key {
     Cover { source: String, url: String },
     Icon { host: String },
+    Mark { id: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,11 @@ impl Images {
             return None;
         }
         self.get(Key::Icon { host: host.to_string() })
+    }
+
+    /// The picture of a bookmark, if it is there.
+    pub fn mark(&self, id: u64) -> Option<Pixels> {
+        self.get(Key::Mark { id })
     }
 
     fn get(&self, key: Key) -> Option<Pixels> {
@@ -163,6 +169,10 @@ impl Inner {
 
 fn fetch(key: &Key, bridge: &Bridge) -> Option<(u32, u32, Vec<u8>)> {
     match key {
+        Key::Mark { id } => {
+            let bytes = std::fs::read(crate::marks::picture_path(*id)).ok()?;
+            picture::decode_small(&bytes, COVER_WIDTH).ok()
+        }
         Key::Cover { source, url } => {
             let path = cache::cover_path(source, url);
             let on_disk = || std::fs::read(&path).ok().and_then(|b| picture::decode_small(&b, COVER_WIDTH).ok());

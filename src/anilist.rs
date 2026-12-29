@@ -50,6 +50,9 @@ pub struct Title {
     pub genres: Vec<String>,
     #[serde(default)]
     pub country: String,
+    /// Only for adults.
+    #[serde(default)]
+    pub adult: bool,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -100,7 +103,7 @@ impl Title {
 }
 
 const SHORT: &str = "id type format status episodes chapters countryOfOrigin averageScore seasonYear \
-     startDate{year} siteUrl genres title{romaji english native} synonyms coverImage{large}";
+     startDate{year} siteUrl isAdult genres title{romaji english native} synonyms coverImage{large}";
 
 fn query(rest: &str) -> String {
     let full = format!(
@@ -194,6 +197,7 @@ fn parse(v: &Value) -> Title {
         score: number(&v["averageScore"]),
         genres: list(&v["genres"]),
         country: text(&v["countryOfOrigin"]),
+        adult: v["isAdult"].as_bool().unwrap_or_default(),
         description: plain(v["description"].as_str().unwrap_or_default()),
         url: text(&v["siteUrl"]),
         links: v["externalLinks"]

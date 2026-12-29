@@ -20,15 +20,19 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
   install from Settings, and so do other plugins made for Kotatsu or Futon.
 - **Browse.** One search asks all your pinned sources at once. Each source also has its own lists,
   orders, genres and settings, such as another address when a site has moved. A pasted link to a
-  series opens it. What is popular right now is listed below your sources.
+  series opens it. Below your sources is what people like who like what you read most, from AniList, and
+  what is popular right now.
 - **Library and Home.** Shelves, your own categories, sorting, and what is new since you last read. Home shows
   everything you read as covers, last read first, each going on where you stopped.
 - **Reader.** A strip to scroll for webtoons, with or without gaps, or one or two pages at a time,
   turning right to left, left to right or downwards. Zoom,
-  full screen, the next chapters fetched ahead, and your place kept to the page.
+  full screen, the next chapters fetched ahead, and your place kept to the page. Auto-scroll moves
+  through a chapter at one of nine speeds, and stops at its end.
 - **Downloads.** The next few unread chapters, all of them, or a range such as `20-25, 30-`. The queue
   can be paused, reordered and retried, and goes on after a restart.
-- **History.** What you read, day by day.
+- **History.** What you read, day by day. Bookmarks keep the pages you love, with a picture and a note.
+  Stats count chapters, time, days in a row, and your genres. Days are counted from when you first read
+  with a version that has them.
 - **Find on other sources.** Looks for a series on every source in your languages, says which are ahead
   and which have gaps, and switches to one with your place and read chapters kept. It also shows
   similar series and the anime made from it.
@@ -111,6 +115,8 @@ The scenes are listed in `src/scenes.rs`. They are made up, so they need no netw
 | `+`, `-`, `0`, `1` | Zoom in, out, to fit, and to the size of the original |
 | `F` | Full screen |
 | `M` | Pause the music, or go on |
+| `B` | Bookmark the page |
+| `S`, `[`, `]` | Auto-scroll on and off, slower and faster |
 | `H`, or a press in the middle | Show or hide the bars |
 
 ## How it works
@@ -131,6 +137,7 @@ other plugin is a program that runs with your rights, and the app asks before it
 | `src/ui/` | The screens |
 | `src/download.rs`, `reader_loader.rs`, `fetch.rs` | The queue, the pages of the open chapter, and getting a page |
 | `src/backup.rs`, `import.rs` | Backups, and taking over those of Futon and Kotatsu |
+| `src/auto_scroll.rs`, `marks.rs`, `stats.rs`, `suggest.rs` | Auto-scroll, bookmarks, what was read when, and what to read next |
 | `src/music.rs`, `audio.rs` | Playlists and what plays when; decoding, levelling and mixing |
 | `src/store.rs`, `cache.rs` | What is remembered, and the images on disk |
 | `src/migrate.rs` | Brings over what the first version of the app kept |

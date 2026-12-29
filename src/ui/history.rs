@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, LocalTime, col, el, row};
-use rune_kit::Kit;
+use rune::{El, GrowthSpec, LocalTime, Tx, col, el, row};
+use rune_kit::{Kit, SegmentedControl};
 
 use super::{EDGE, button, cover, day, empty, header, icon_button, icons, primary, scroll, section, words};
 use crate::app::{Act, Screen, State};
@@ -12,6 +12,17 @@ use crate::store::Record;
 enum Line {
     Day(String),
     Series(i64),
+}
+
+/// The screens there are about what was read, to go from one to another.
+pub fn parts(k: &Kit, now: &Screen) -> El {
+    const PARTS: [Screen; 3] = [Screen::History, Screen::Marks, Screen::Stats];
+    SegmentedControl::new(&["Read", "Bookmarks", "Stats"], PARTS.iter().position(|p| p == now))
+        .label("Part of the history")
+        .fit()
+        .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.tab(PARTS[i].clone()))
+        .build(k)
+        .key("history-parts")
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
@@ -29,7 +40,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         })
         .build(k)
         .key("clear-history");
-    let page = col().w_full().h_full().child(header(s, k, "History", "", row().child(clear)));
+    let page = col().w_full().h_full().child(header(s, k, "History", "", row().child(clear).child(parts(k, &Screen::History))));
     if history.is_empty() {
         return page.child(empty(
             k,

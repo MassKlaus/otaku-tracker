@@ -58,6 +58,22 @@ pub fn decode_small(bytes: &[u8], max_width: u32) -> Result<(u32, u32, Vec<u8>),
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
+/// A small JPEG of a part of an image: as wide as the image, `shape` times as tall as wide, and
+/// starting `from` of the way down, or as far down as there is that much left.
+pub fn part(bytes: &[u8], from: f32, shape: f32, width: u32) -> Result<Vec<u8>, String> {
+    let image = image::load_from_memory(bytes).map_err(|e| format!("unreadable image: {e}"))?;
+    let (w, h) = (image.width(), image.height());
+    if w == 0 || h == 0 {
+        return Err("the image is empty".to_string());
+    }
+    let tall = ((w as f32 * shape) as u32).clamp(1, h);
+    let top = ((h as f32 * from.clamp(0.0, 1.0)) as u32).min(h - tall);
+    let small = image.crop_imm(0, top, w, tall).thumbnail(width, u32::MAX).into_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    small.write_to(&mut out, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +90,20 @@ mod tests {
         assert!(validate(b"  <!DOCTYPE html><html>").unwrap_err().contains("web page"));
         assert!(validate(b"RIFF\xff\xff\x00\x00WEBPVP8 ").unwrap_err().contains("incomplete"));
         assert_eq!(validate(&png(3, 5)), Ok((3, 5)));
+    }
+
+    #[test]
+    fn a_part_is_cut_out_where_it_is_asked_for() {
+        let mut tall = image::RgbImage::new(400, 4000);
+        tall.enumerate_pixels_mut().filter(|(_, y, _)| *y >= 2000).for_each(|(.., p)| *p = image::Rgb([255; 3]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        tall.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let look = |from: f32| decode(&part(bytes.get_ref(), from, 1.45, 200).unwrap()).unwrap();
+        let (w, h, dark) = look(0.0);
+        assert_eq!((w, h), (200, 290));
+        assert!(dark[0] < 10);
+        assert!(look(0.5).2[0] > 245 && look(1.0).2[0] > 245, "the end is moved up to fit");
+        assert_eq!(decode(&part(&png(300, 100), 0.4, 1.45, 340).unwrap()).unwrap().1, 113);
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod anilist;
 mod anime;
 mod app;
 mod audio;
+mod auto_scroll;
 mod bridge;
 mod browse;
 #[cfg(feature = "bundle")]
@@ -17,12 +18,13 @@ mod categories;
 mod debug;
 mod download;
 mod fetch;
-#[cfg(windows)]
 mod genres;
+#[cfg(windows)]
 mod icon;
 mod images;
 mod import;
 mod library;
+mod marks;
 mod migrate;
 mod model;
 mod music;
@@ -31,7 +33,9 @@ mod reader;
 mod reader_loader;
 mod scenes;
 mod settings;
+mod stats;
 mod store;
+mod suggest;
 #[cfg(test)]
 mod testing;
 mod ui;
@@ -51,6 +55,7 @@ fn main() {
     let app = rune::App::new(AppSpec::<State> {
         scenes: scenes::ALL,
         on_key: Some(ui::shell::on_key),
+        poll: Some(auto_scroll::poll),
         min_size: Some((900.0, 600.0)),
         ..AppSpec::new("Otaku Tracker", (1240.0, 820.0), State::empty, ui::shell::view)
     });

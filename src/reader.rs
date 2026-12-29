@@ -117,6 +117,8 @@ pub struct Reading {
     turned: u64,
     saved: Option<(usize, f32, bool)>,
     prepared_next: bool,
+    /// It was opened to look at a bookmark, so the series is still read to where it was.
+    pub visiting: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -150,6 +152,7 @@ impl Reading {
             turned: 0,
             saved: None,
             prepared_next: false,
+            visiting: false,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -217,11 +220,34 @@ impl Reading {
 
     /// How far down the strip the screen starts, at a strip `width` points wide.
     pub fn strip_offset(&self, width: f32) -> f32 {
-        let page = self.page.get().min(self.count().saturating_sub(1));
+        self.offset_at(self.page.get(), self.native.get(), width)
+    }
+
+    /// How far down the strip a place is, `within` being a share of its page.
+    pub fn offset_of(&self, page: usize, within: f32, width: f32) -> f32 {
+        self.offset_at(page, within * self.size(page).1 as f32, width)
+    }
+
+    fn offset_at(&self, page: usize, native: f32, width: f32) -> f32 {
+        let page = page.min(self.count().saturating_sub(1));
         let above: f32 = self.sizes[..page].iter().map(|s| display_height(s, width)).sum();
         let (w, h) = self.size(page);
         let gap = self.gap.get();
-        above + gap * page as f32 + (self.native.get() * width / w as f32).clamp(0.0, width * h as f32 / w as f32 + gap)
+        above + gap * page as f32 + (native * width / w as f32).clamp(0.0, width * h as f32 / w as f32 + gap)
+    }
+
+    /// Whether a page is drawn, or won't be.
+    pub fn is_settled(&self, page: usize) -> bool {
+        self.pixels[page].ready() || self.failed.contains_key(&page)
+    }
+
+    /// Whether everything on a screen `height` points tall is drawn, in a strip `width` wide.
+    pub fn is_drawn(&self, width: f32, height: f32) -> bool {
+        let bottom = self.strip_offset(width) + height;
+        let first = self.page.get().min(self.count().saturating_sub(1));
+        (first..self.count())
+            .take_while(|page| *page == first || self.offset_at(*page, 0.0, width) < bottom)
+            .all(|page| self.is_settled(page))
     }
 
     /// Puts the top of the screen `offset` points down the strip.
@@ -247,7 +273,7 @@ impl Reading {
         self.at_end.set(known && offset + STRIP_END >= max);
     }
 
-    fn within(&self) -> f32 {
+    pub fn within(&self) -> f32 {
         (self.native.get() / self.size(self.page.get()).1 as f32).min(1.0)
     }
 
@@ -449,12 +475,20 @@ impl State {
         if matches!(reading.opening, Opening::Ready) {
             cache::forget_chapter(&reading.key);
         }
+        let visiting = reading.visiting;
         self.open_chapter(reading.series, reading.chapter.id, start);
+        if let Some(reading) = &mut self.reading {
+            reading.visiting = visiting;
+        }
     }
 
     pub fn close_reader(&mut self) {
         self.record_place();
         self.stop_with_reading();
+        self.auto = None;
+        // What is done until the next chapter is opened isn't reading.
+        self.active_at = 0;
+        self.save_log();
         let series = self.reading.take().map(|r| r.series);
         // The series' own page is what is behind a chapter, wherever it was opened from.
         self.screen = self.trail.pop().unwrap_or(Screen::Home);
@@ -471,11 +505,17 @@ impl State {
         if !matches!(reading.opening, Opening::Ready) || reading.count() == 0 {
             return;
         }
+        let now = now_ms();
+        self.note_reading(now);
+        let Some(reading) = &mut self.reading else { return };
+        if reading.visiting {
+            return;
+        }
         let last = reading.count() - 1;
         let page = reading.page.get().min(last);
         let done = if strip { reading.at_end.get() } else { reading.spread(pairs).1 >= last };
         let within = if strip && !done { reading.within() } else { 0.0 };
-        let now = (page, within, done);
+        let place = (page, within, done);
         // Moving less than a screen or so within a tall page isn't worth a write.
         let tall = reading.size(page).1 as f32;
         let same = |old: (usize, f32, bool)| {
@@ -484,7 +524,7 @@ impl State {
         if reading.saved.is_some_and(same) {
             return;
         }
-        reading.saved = Some(now);
+        reading.saved = Some(place);
         let (series, chapter) = (reading.series, reading.chapter.clone());
         let pages = reading.count();
         let prepare = page + 3 >= pages && !std::mem::replace(&mut reading.prepared_next, page + 3 >= pages);
@@ -499,13 +539,14 @@ impl State {
             pages,
             within,
             done: done || (was_done && page == last),
-            at: now_ms(),
+            at: now,
         });
         record.fresh.remove(&chapter.id);
-        if done {
-            record.read.insert(chapter.id);
+        if done && record.read.insert(chapter.id) {
+            self.note_finished(now);
         }
         self.save_record(series);
+        self.save_log();
         if prepare {
             self.prepare_next();
         }
@@ -611,6 +652,7 @@ impl State {
         let to = (reading.strip_offset(width) + dy).clamp(0.0, max);
         self.scroll_to(to);
         self.reader_bars = false;
+        self.hold_auto();
     }
 
     /// Moves the strip to a share of its length.
@@ -618,7 +660,7 @@ impl State {
         self.scroll_to(share.clamp(0.0, 1.0) * self.strip_max.get());
     }
 
-    fn scroll_to(&mut self, offset: f32) {
+    pub fn scroll_to(&mut self, offset: f32) {
         let Some(reading) = self.reading.as_ref().filter(|r| r.count() > 0) else { return };
         reading.place_at(offset, self.strip_width.get());
         reading.note_end(offset, self.strip_max.get());

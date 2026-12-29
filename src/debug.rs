@@ -150,6 +150,8 @@ fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
                 ("browse", Screen::Browse),
                 ("anime", Screen::Anime),
                 ("history", Screen::History),
+                ("bookmarks", Screen::Marks),
+                ("stats", Screen::Stats),
                 ("downloads", Screen::Downloads),
                 ("music", Screen::Music),
                 ("settings", Screen::Settings),
@@ -199,6 +201,14 @@ fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
         "share" => s.scroll_to_share(by as f32),
         "page" => s.turn_page(by as isize),
         "chapter" => s.turn_chapter(by as isize),
+        "auto" => s.toggle_auto(),
+        "faster" => s.step_auto_speed(by as isize),
+        "mark" => s.toggle_mark(),
+        "open mark" => {
+            let mark = s.marks().first().map(|(r, m)| (r.manga.id, m.id)).ok_or("no bookmarks")?;
+            s.open_mark(mark.0, mark.1);
+        }
+        "suggest" => s.suggest(true),
         "bars" => s.reader_bars = by > 0.0,
         "mode" => s.set_mode(match words()? {
             "manga" => ReadMode::Manga,
@@ -251,6 +261,7 @@ fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
 }
 
 fn state(s: &State) -> Value {
+    let totals = s.totals();
     json!({
         "screen": format!("{:?}", s.screen),
         "trail": s.trail.len(),
@@ -334,6 +345,13 @@ fn state(s: &State) -> Value {
             "held": s.queue.held, "failed": s.queue.failed, "completed": s.queue.completed,
             "jobs": s.queue.jobs.iter().map(|j| json!([j.label, format!("{:?}", j.status)])).collect::<Vec<_>>(),
         },
+        "auto": s.auto.is_some(),
+        "offset": s.reading.as_ref().filter(|r| r.count() > 0).map(|r| r.strip_offset(s.strip_width.get())),
+        "marks": s.marks().iter().map(|(_, m)| m).collect::<Vec<_>>(),
+        "suggesting": s.suggesting,
+        "suggestions": s.suggestions.list.iter().map(|t| json!([t.title.title, t.because, t.title.genres])).collect::<Vec<_>>(),
+        "log": s.log,
+        "totals": [totals.chapters, totals.series, totals.genres.iter().take(8).collect::<Vec<_>>(), totals.most.iter().take(5).collect::<Vec<_>>()],
         "stored": s.cache.downloaded.len(),
         "anime": {"results": s.anime.results.len(), "list": s.anime.list.len(), "loading": s.anime.loading},
     })
