@@ -115,10 +115,15 @@ fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
             .build(k)
             .key(key)
     };
+    let series = reading.series;
+    let kept = s.record(series).is_some_and(|r| r.in_library);
+    let (heart, keep) = match kept {
+        true => (&icons::HEARTED, "In your library. Press to take it out (L)"),
+        false => (&icons::HEART, "Add to your library (L)"),
+    };
     let here = s.mark_here().map(|m| (m.id, m.note.is_empty()));
     let marked = here.is_some();
     if let Some((mark, blank)) = here {
-        let series = reading.series;
         bar = bar.child(
             button(if blank { "Add a note" } else { "Your note" }, &icons::PENCIL)
                 .on_press(move |s: &mut State| s.open_note(series, mark))
@@ -129,6 +134,7 @@ fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
     bar = bar
         .child(step("chapter-prev", "Previous", "Previous chapter (P)", -1))
         .child(step("chapter-next", "Next chapter", "Next chapter (N)", 1))
+        .child(tool(k, "reader-library", heart, keep, keep_series))
         .child(tool(k, "reader-mark", if marked { &icons::MARKED } else { &icons::MARK }, "Bookmark this page (B)", State::toggle_mark))
         .child(tool(k, "reader-music", &icons::MUSIC, "Music (M to pause it)", |s| s.music.panel = !s.music.panel))
         .child(tool(k, "reader-reload", &icons::RELOAD, "Get this chapter again", State::reload_chapter));
@@ -137,6 +143,12 @@ fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
         bar = bar.child(open_link(k, "Open in browser", url.clone()).key("reader-open"));
     }
     panel(k, bar.key("reader-top"))
+}
+
+fn keep_series(s: &mut State) {
+    if let Some(series) = s.reading.as_ref().map(|r| r.series) {
+        s.toggle_library(series);
+    }
 }
 
 fn bottom_bar(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {
@@ -573,6 +585,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "f" | "F" => tx.toggle_full_screen(),
             "m" | "M" => s.toggle_music(),
             "b" | "B" => s.toggle_mark(),
+            "l" | "L" => keep_series(s),
             "s" | "S" => s.toggle_auto(),
             "[" => s.step_auto_speed(-1),
             "]" => s.step_auto_speed(1),

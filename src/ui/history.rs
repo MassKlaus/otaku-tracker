@@ -120,6 +120,12 @@ fn entry(s: &State, k: &Kit, r: &Record) -> El {
                     k.c.text_faint,
                 )),
         )
+        .children((!r.in_library).then(|| {
+            button("Add to library", &icons::HEART)
+                .on_press(move |s: &mut State| s.toggle_library(id))
+                .build(k)
+                .key("keep")
+        }))
         .child(
             button("Continue", &icons::PLAY)
                 .on_press(move |s: &mut State| s.continue_reading(id))

@@ -117,6 +117,13 @@ impl State {
         }
     }
 
+    /// Adds a series to the library, or takes it out. It comes back to the shelf it was on.
+    pub fn toggle_library(&mut self, id: i64) {
+        let Some(record) = self.record(id) else { return };
+        let to = (!record.in_library).then_some(record.shelf);
+        self.set_shelf(id, to);
+    }
+
     pub fn set_branch(&mut self, id: i64, branch: String) {
         if let Some(record) = self.records.get_mut(&id) {
             record.branch = Some(branch);

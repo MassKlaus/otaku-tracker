@@ -372,6 +372,33 @@ fn home_lists_what_was_read_and_goes_on_from_there() {
 }
 
 #[test]
+fn what_is_read_is_added_to_the_library() {
+    let mut rt = open("reader");
+    let series = rt.state.reading.as_ref().unwrap().series;
+    let kept = |rt: &Runtime<State>| rt.state.record(series).unwrap().in_library;
+    rt.state.records.get_mut(&series).unwrap().shelf = crate::store::Shelf::Paused;
+    let was = kept(&rt);
+    press(&mut rt, "reader-library");
+    assert_eq!(kept(&rt), !was);
+    key(&mut rt, Key::Text("l".into()));
+    assert_eq!(kept(&rt), was);
+    assert_eq!(rt.state.record(series).unwrap().shelf, crate::store::Shelf::Paused, "it keeps its shelf");
+
+    for (scene, add) in [("home-add", None), ("history-add", Some("keep"))] {
+        let mut rt = open(scene);
+        let ids: Vec<i64> = rt.state.history().iter().take(2).map(|r| r.manga.id).collect();
+        assert!(ids.iter().all(|id| !rt.state.record(*id).unwrap().in_library));
+        press(&mut rt, add.unwrap_or("now-add"));
+        if add.is_none() {
+            press(&mut rt, &format!("home-add-{}", ids[1]));
+            assert!(rt.state.record(ids[1]).unwrap().in_library);
+        }
+        assert!(ids.iter().any(|id| rt.state.record(*id).unwrap().in_library));
+        assert!(rt.state.screen != Screen::Reader, "adding doesn't open it");
+    }
+}
+
+#[test]
 fn a_playlist_gets_its_genres() {
     let mut rt = open("music-genre-list");
     press(&mut rt, "genre-off-action");

@@ -109,6 +109,7 @@ The scenes are listed in `src/scenes.rs`. They are made up, so they need no netw
 | `F` | Full screen |
 | `M` | Pause the music, or go on |
 | `B` | Bookmark the page |
+| `L` | Add the series to the library, or take it out |
 | `S`, `[`, `]` | Auto-scroll on and off, slower and faster |
 | `H`, or a press in the middle | Show or hide the bars |
 

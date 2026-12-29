@@ -66,6 +66,8 @@ pub const ALL: &[Scene] = &[
     ("music-empty", |s| at(s, Screen::Music)),
     ("reader-music", reader_music),
     ("settings", |s| at(s, Screen::Settings)),
+    ("home-add", |s| not_kept(s, Screen::Home)),
+    ("history-add", |s| not_kept(s, Screen::History)),
     ("reader", |s| reading(s, ReadMode::Webtoon)),
     ("reader-auto", |s| {
         reading(s, ReadMode::Webtoon);
@@ -157,6 +159,13 @@ fn source_info(name: &str, title: &str, domain: &str, kind: &str) -> SourceInfo 
         broken: false,
         domain: domain.into(),
     }
+}
+
+/// Some of what was read isn't in the library.
+fn not_kept(s: &mut State, screen: Screen) {
+    at(s, screen);
+    let ids: Vec<i64> = s.history().iter().take(3).map(|r| r.manga.id).collect();
+    ids.iter().for_each(|id| s.records.get_mut(id).unwrap().in_library = false);
 }
 
 /// A library that has been in use for a while.

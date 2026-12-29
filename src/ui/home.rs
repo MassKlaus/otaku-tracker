@@ -189,6 +189,12 @@ fn now_reading(s: &State, k: &Kit, r: &Record) -> El {
                                 .build(k)
                                 .key("continue"),
                         )
+                        .children((!r.in_library).then(|| {
+                            button("Add to library", &icons::HEART)
+                                .on_press(move |s: &mut State| s.toggle_library(id))
+                                .build(k)
+                                .key("now-add")
+                        }))
                         .child(quiet(k, left)),
                 ),
         )
@@ -206,6 +212,13 @@ fn place_card(s: &State, k: &Kit, width: f32, r: &Record) -> El {
         .on_press(move |s: &mut State| s.open_series(id))
         .build(k)
         .key(format!("home-info-{id}"));
+    let add = (!r.in_library).then(|| {
+        let add = icon_button(&icons::HEART, "Add to your library")
+            .on_press(move |s: &mut State| s.toggle_library(id))
+            .build(k)
+            .key(format!("home-add-{id}"));
+        el().radius(8.0).fill(Color::BLACK.alpha(0.6)).child(add)
+    });
     card(
         s,
         k,
@@ -222,7 +235,11 @@ fn place_card(s: &State, k: &Kit, width: f32, r: &Record) -> El {
     )
     .on_press(move |s: &mut State| s.continue_reading(id))
     .child(
-        el().pin(None, Some(6.0), Some(6.0), None).radius(8.0).fill(Color::BLACK.alpha(0.6)).child(details),
+        row()
+            .pin(None, Some(6.0), Some(6.0), None)
+            .gap(6.0)
+            .children(add)
+            .child(el().radius(8.0).fill(Color::BLACK.alpha(0.6)).child(details)),
     )
 }
 
