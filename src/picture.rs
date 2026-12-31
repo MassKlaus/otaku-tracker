@@ -1,5 +1,7 @@
 //! Decoding the images sites send, and refusing what only claims to be one.
 
+use crate::store::CoverEffect;
+
 /// Checks that bytes are a whole image, without decoding it, and gives its size.
 pub fn validate(bytes: &[u8]) -> Result<(u32, u32), String> {
     if bytes.is_empty() {
@@ -74,6 +76,76 @@ pub fn part(bytes: &[u8], from: f32, shape: f32, width: u32) -> Result<Vec<u8>, 
     Ok(out.into_inner())
 }
 
+/// Validates and resizes a user-chosen cover image to a clean JPEG for local storage.
+pub fn encode_cover(bytes: &[u8], max_width: u32) -> Result<Vec<u8>, String> {
+    let image = image::load_from_memory(bytes).map_err(|e| format!("unreadable image: {e}"))?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err("the image is empty".to_string());
+    }
+    let small = if image.width() > max_width {
+        image.thumbnail(max_width, u32::MAX)
+    } else {
+        image
+    };
+    let rgb = small.into_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    rgb.write_to(&mut out, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+/// Applies a per-series visual effect to decoded RGBA cover pixels.
+pub fn apply_effect(w: u32, h: u32, rgba: Vec<u8>, effect: CoverEffect) -> (u32, u32, Vec<u8>) {
+    match effect {
+        CoverEffect::Normal | CoverEffect::Hidden => (w, h, rgba),
+        CoverEffect::Blur => {
+            let Some(img) = image::RgbaImage::from_raw(w, h, rgba.clone()) else {
+                return (w, h, rgba);
+            };
+            let out = image::imageops::blur(&img, 5.5);
+            (out.width(), out.height(), out.into_raw())
+        }
+        CoverEffect::HeavyBlur => {
+            let Some(img) = image::RgbaImage::from_raw(w, h, rgba.clone()) else {
+                return (w, h, rgba);
+            };
+            let out = image::imageops::blur(&img, 14.0);
+            (out.width(), out.height(), out.into_raw())
+        }
+        CoverEffect::Pixelate => {
+            let Some(img) = image::RgbaImage::from_raw(w, h, rgba.clone()) else {
+                return (w, h, rgba);
+            };
+            let blocks_w = 14u32.min(w).max(1);
+            let blocks_h = ((u64::from(h) * u64::from(blocks_w)) / u64::from(w).max(1)).max(1) as u32;
+            let tiny = image::imageops::resize(&img, blocks_w, blocks_h, image::imageops::FilterType::Triangle);
+            let out = image::imageops::resize(&tiny, w, h, image::imageops::FilterType::Nearest);
+            (out.width(), out.height(), out.into_raw())
+        }
+        CoverEffect::Dim => {
+            let mut out = rgba;
+            for px in out.chunks_exact_mut(4) {
+                let luma = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+                for c in &mut px[..3] {
+                    let muted = (*c as f32) * 0.3 + luma * 0.7;
+                    *c = (muted * 0.34).clamp(0.0, 255.0) as u8;
+                }
+            }
+            (w, h, out)
+        }
+        CoverEffect::Grayscale => {
+            let mut out = rgba;
+            for px in out.chunks_exact_mut(4) {
+                let luma = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
+                    .clamp(0.0, 255.0) as u8;
+                px[0] = luma;
+                px[1] = luma;
+                px[2] = luma;
+            }
+            (w, h, out)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +183,33 @@ mod tests {
         let (w, h, rgba) = decode_small(&png(900, 1200), 300).unwrap();
         assert_eq!((w, h, rgba.len()), (300, 400, 300 * 400 * 4));
         assert_eq!(decode_small(&png(100, 150), 300).unwrap().0, 100);
+    }
+
+    #[test]
+    fn cover_effects_transform_pixels_and_encode_cover_works() {
+        let mut img = image::RgbaImage::new(40, 60);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = if x < 20 { image::Rgba([220, 40, 30, 255]) } else { image::Rgba([30, 180, 220, 255]) };
+            if y == 0 {
+                p[3] = 255;
+            }
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let encoded = encode_cover(bytes.get_ref(), 30).unwrap();
+        let (w, h, rgba) = decode(&encoded).unwrap();
+        assert_eq!((w, h), (30, 45));
+
+        for effect in [
+            CoverEffect::Blur,
+            CoverEffect::HeavyBlur,
+            CoverEffect::Pixelate,
+            CoverEffect::Dim,
+            CoverEffect::Grayscale,
+        ] {
+            let (ew, eh, out) = apply_effect(w, h, rgba.clone(), effect);
+            assert_eq!((ew, eh, out.len()), (w, h, rgba.len()));
+            assert_ne!(out, rgba, "{effect:?} should alter pixel data");
+        }
     }
 }

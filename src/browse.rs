@@ -1,7 +1,7 @@
 //! Finding things to read: one source's lists, a search through many sources at once, and the
 //! same series on other sources.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -60,6 +60,8 @@ pub struct Search {
     pub id: u64,
     pub words: String,
     pub results: Vec<(String, Hits)>,
+    /// Chapter counts fetched in the background for visible search results.
+    pub chapter_counts: HashMap<i64, usize>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -399,24 +401,66 @@ impl State {
             id,
             words: words.clone(),
             results: names.iter().map(|n| (n.clone(), Hits::Waiting)).collect(),
+            chapter_counts: HashMap::new(),
             cancel: Arc::clone(&cancel),
         });
+        let count_cancel = Arc::clone(&cancel);
         self.ask_sources(names, cancel, move |b, source| {
             let query = Query { text: words.clone(), ..Default::default() };
             b.list(source, &query, 0)
         }, move |s, source, answer| {
             s.note_health(&source, answer.as_ref().err());
             let adult = s.shows_adult(&source);
-            let Some(search) = s.search.as_mut().filter(|f| f.id == id) else { return };
-            let words = search.words.clone();
-            let Some(slot) = search.results.iter_mut().find(|(name, _)| *name == source) else { return };
-            slot.1 = match answer {
-                Ok(mut listing) => {
-                    listing.items.retain(|m| adult || !m.nsfw);
-                    Hits::Found(best_first(&words, listing.items))
+            let mut to_count = Vec::new();
+            {
+                let Some(search) = s.search.as_mut().filter(|f| f.id == id) else { return };
+                let words = search.words.clone();
+                let Some(slot) = search.results.iter_mut().find(|(name, _)| *name == source) else { return };
+                slot.1 = match answer {
+                    Ok(mut listing) => {
+                        listing.items.retain(|m| adult || !m.nsfw);
+                        let sorted = best_first(&words, listing.items);
+                        for m in sorted.iter().take(6) {
+                            if m.chapters.is_empty()
+                                && !search.chapter_counts.contains_key(&m.id)
+                                && !s.records.get(&m.id).is_some_and(|r| !r.manga.chapters.is_empty())
+                            {
+                                to_count.push(m.seed());
+                            }
+                        }
+                        Hits::Found(sorted)
+                    }
+                    Err(e) => Hits::Failed(e),
+                };
+            }
+            if !to_count.is_empty() {
+                s.fetch_search_counts(id, to_count, Arc::clone(&count_cancel));
+            }
+        });
+    }
+
+    /// Fetches chapter counts in the background for the top visible search results of a source.
+    fn fetch_search_counts(&self, search_id: u64, items: Vec<Manga>, cancel: Arc<AtomicBool>) {
+        let Some(handle) = self.handle.clone() else { return };
+        let bridge = self.bridge.clone();
+        let languages = self.settings.languages.clone();
+        std::thread::spawn(move || {
+            for seed in items {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-                Err(e) => Hits::Failed(e),
-            };
+                let Ok(full) = bridge.details(&seed) else { continue };
+                let branch = full.branch_in(&languages).unwrap_or_else(|| full.default_branch());
+                let count = full.chapters.iter().filter(|c| c.branch == branch).count();
+                let id = seed.id;
+                if count > 0 {
+                    handle.update(move |s: &mut State, _| {
+                        if let Some(search) = s.search.as_mut().filter(|f| f.id == search_id) {
+                            search.chapter_counts.insert(id, count);
+                        }
+                    });
+                }
+            }
         });
     }
 

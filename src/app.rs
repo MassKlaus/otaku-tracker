@@ -15,7 +15,7 @@ use crate::browse::{Alternatives, Feed, Search};
 use crate::cache::{self, CacheSnapshot};
 use crate::download::{DownloadManager, Order, QueueSnapshot, SavedQueue};
 use crate::images::Images;
-use crate::library::{Picker, Selection};
+use crate::library::{Customizing, Picker, Selection};
 use crate::model::{Manga, SourceInfo};
 use crate::music::{self, Music};
 use crate::backup::Saved;
@@ -125,9 +125,9 @@ pub struct State {
     pub records: HashMap<i64, Record>,
     pub loading: HashSet<i64>,
     pub troubles: HashMap<i64, Trouble>,
-    /// Chapters to point out as new on the series page that is open.
-    pub just_new: HashSet<i64>,
     pub shelf: Option<Shelf>,
+    /// Whether the library is showing series marked `hide_from_library`.
+    pub show_hidden: bool,
     pub library_query: TextEdit,
     pub history_query: TextEdit,
     /// Checking for new chapters: how many series are done, and how many there are.
@@ -135,6 +135,7 @@ pub struct State {
     /// How many of the series from a phone have been read from their sites.
     pub bringing: Option<(usize, usize)>,
     pub picker: Option<Picker>,
+    pub customizing: Option<Customizing>,
     pub naming: Option<Naming>,
     pub tagging: Option<Tagging>,
     pub noting: Option<Noting>,
@@ -184,6 +185,9 @@ pub struct State {
     pub watching: Option<Watching>,
     pub watch_bars: bool,
     pub music: Music,
+    pub update_checking: bool,
+    pub update_status: Option<String>,
+    pub update_ready: Option<crate::updater::ReadyUpdate>,
     next_id: u64,
 }
 
@@ -195,11 +199,13 @@ impl State {
 
     /// The real one, with everything remembered from before.
     pub fn open(handle: AppHandle<State>) -> Self {
+        crate::updater::apply_pending_on_boot();
         let first_run = !store::data_dir().join("library").exists();
         let settings = store::load("settings.json").or_else(migrate::old_settings).unwrap_or_default();
         let records = if first_run { migrate::old_library() } else { store::load_records() };
         let queue = store::load("queue.json").unwrap_or_default();
-        let anime = store::load("anime.json").map(Anime::with_list).unwrap_or_default();
+        let mut anime = store::load("anime.json").map(Anime::with_list).unwrap_or_default();
+        anime.places = store::load("episodes.json").unwrap_or_default();
         let mut s = Self::build(Some(handle), settings, records, queue, anime);
         if first_run {
             let _ = std::fs::create_dir_all(store::data_dir().join("library"));
@@ -216,6 +222,9 @@ impl State {
         s.rescan_cache();
         if s.settings.home == Side::Anime {
             s.load_trending();
+        }
+        if s.settings.auto_update {
+            s.check_for_app_update(false);
         }
         s.task(
             |_| anilist::trending(Medium::Manga),
@@ -270,13 +279,14 @@ impl State {
             records: records.into_iter().map(|r| (r.manga.id, r)).collect(),
             loading: HashSet::new(),
             troubles: HashMap::new(),
-            just_new: HashSet::new(),
             shelf: None,
+            show_hidden: false,
             library_query: TextEdit::new(""),
             history_query: TextEdit::new(""),
             checking: None,
             bringing: None,
             picker: None,
+            customizing: None,
             naming: None,
             tagging: None,
             noting: None,
@@ -309,6 +319,9 @@ impl State {
             watching: None,
             watch_bars: true,
             music,
+            update_checking: false,
+            update_status: None,
+            update_ready: None,
             next_id: 0,
         }
     }
@@ -404,7 +417,12 @@ impl State {
     }
 
     pub fn back(&mut self) {
-        if self.noting.take().is_some() || self.confirm.take().is_some() || self.menu.take().is_some() || self.selection.take().is_some() {
+        if self.customizing.take().is_some()
+            || self.noting.take().is_some()
+            || self.confirm.take().is_some()
+            || self.menu.take().is_some()
+            || self.selection.take().is_some()
+        {
             return;
         }
         if self.screen == Screen::Reader {
@@ -424,6 +442,7 @@ impl State {
     pub(crate) fn arrived(&mut self) {
         self.settle_name();
         self.menu = None;
+        self.customizing = None;
         self.noting = None;
         self.picker = None;
         self.selection = None;
@@ -481,6 +500,7 @@ impl State {
     /// Starts the process that reads the sources, and learns which there are.
     pub fn start_engine(&mut self) {
         self.engine = Engine::Starting;
+        self.check_episodes_if_due();
         self.task(Bridge::sources, |s, answer| match answer {
             Ok(sources) => {
                 let first = s.engine != Engine::Ready;
@@ -610,6 +630,54 @@ impl State {
 
     pub fn remove_plugin(&mut self, id: String) {
         self.change_plugins("Removing…", move |b| b.plugin_remove(&id));
+    }
+
+    pub fn check_for_app_update(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = Some("Checking GitHub for updates…".to_string());
+        }
+        self.task(
+            |_| crate::updater::check_and_apply(),
+            move |s, answer| {
+                s.update_checking = false;
+                match answer {
+                    Ok(crate::updater::Outcome::Updated(ready)) => {
+                        s.update_status = Some(ready.summary());
+                        s.update_ready = Some(ready);
+                    }
+                    Ok(crate::updater::Outcome::UpToDate { version }) => {
+                        s.update_status = Some(format!("Up to date (v{version})"));
+                        if manual {
+                            s.say(format!("Otaku Tracker is up to date (v{version})"));
+                        }
+                    }
+                    Ok(crate::updater::Outcome::SkippedDev) => {
+                        if manual {
+                            s.update_status = Some("Skipped in dev build".to_string());
+                            s.say("Running a dev build — updates are skipped.");
+                        }
+                    }
+                    Err(e) => {
+                        crate::debug::always_event("app_update_error", serde_json::json!({"error": e}));
+                        if manual {
+                            s.update_status = Some(format!("Update check failed: {e}"));
+                            s.say(format!("Could not check for updates: {e}"));
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn restart_for_update(&mut self) {
+        self.close();
+        if let Err(e) = crate::updater::relaunch_now() {
+            self.say(e);
+        }
     }
 
     // --- keeping things ------------------------------------------------------------------------

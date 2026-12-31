@@ -441,12 +441,26 @@ pub fn download_episode(
     Ok(())
 }
 
-pub fn ffmpeg_exe() -> &'static str {
-    "ffmpeg"
+fn bundled_tool(name: &str) -> std::path::PathBuf {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [dir.join("ffmpeg").join(&file), dir.join(&file)] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    std::path::PathBuf::from(name)
 }
 
-pub fn ffprobe_exe() -> &'static str {
-    "ffprobe"
+pub fn ffmpeg_exe() -> std::path::PathBuf {
+    bundled_tool("ffmpeg")
+}
+
+pub fn ffprobe_exe() -> std::path::PathBuf {
+    bundled_tool("ffprobe")
 }
 
 pub fn add_http_args(cmd: &mut Command, source: &StreamSource, is_hls: bool) {

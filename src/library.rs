@@ -2,6 +2,7 @@
 //! hear about new ones.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::TextEdit;
@@ -11,10 +12,17 @@ use crate::bridge::Trouble;
 use crate::cache::{self, ChapterDiskState, now_ms};
 use crate::download::JobStatus;
 use crate::model::{Chapter, Manga};
+use crate::picture;
 use crate::settings::LibrarySort;
-use crate::store::{Record, Shelf};
+use crate::store::{self, CoverEffect, Record, Shelf};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// Editing a series' custom name, cover, effect, and visibility.
+pub struct Customizing {
+    pub series: i64,
+    pub title: TextEdit,
+}
 
 /// Choosing which chapters of a series to download, by a rule or by their numbers.
 pub struct Picker {
@@ -42,11 +50,8 @@ pub struct Selection {
 impl State {
     /// Opens a series' page, and reads its chapters if they aren't known or are old.
     pub fn open_series(&mut self, id: i64) {
-        let Some(record) = self.records.get_mut(&id) else { return };
-        self.just_new = record.fresh.iter().copied().collect();
-        if !record.fresh.is_empty() {
-            record.fresh.clear();
-            self.save_record(id);
+        if self.record(id).is_none() {
+            return;
         }
         self.go(Screen::Series(id));
         let stale = self.record(id).is_some_and(|r| now_ms().saturating_sub(r.fetched) > HOUR_MS);
@@ -76,9 +81,6 @@ impl State {
                 if record.branch.is_none() {
                     record.branch = record.manga.branch_in(&self.settings.languages);
                 }
-                if self.screen == Screen::Series(id) {
-                    self.just_new.extend(std::mem::take(&mut record.fresh));
-                }
                 self.note_health(&source, None);
                 self.save_record(id);
             }
@@ -96,7 +98,7 @@ impl State {
 
     pub fn set_shelf(&mut self, id: i64, shelf: Option<Shelf>) {
         let Some(record) = self.records.get_mut(&id) else { return };
-        let title = record.manga.title.clone();
+        let title = record.display_title().to_string();
         let was = record.in_library;
         match shelf {
             Some(shelf) => {
@@ -167,6 +169,128 @@ impl State {
         }
     }
 
+    // --- per-series customization --------------------------------------------------------------
+
+    pub fn open_customize(&mut self, id: i64) {
+        let Some(current) = self.record(id).map(|r| r.custom_title.clone().unwrap_or_default()) else { return };
+        self.menu = None;
+        self.customizing = Some(Customizing { series: id, title: TextEdit::new(&current) });
+    }
+
+    /// Saves the custom display name typed in the customize dialog.
+    pub fn save_custom_title(&mut self) {
+        let Some(customizing) = &self.customizing else { return };
+        let id = customizing.series;
+        let typed = customizing.title.text.trim().to_string();
+        let Some(record) = self.records.get_mut(&id) else { return };
+        record.custom_title = if typed.is_empty() || typed == record.manga.title {
+            None
+        } else {
+            Some(typed)
+        };
+        self.save_record(id);
+    }
+
+    /// Closes the customize dialog, applying any pending title edit first.
+    pub fn close_customize(&mut self) {
+        self.save_custom_title();
+        self.customizing = None;
+    }
+
+    /// Sets a local image file as the custom cover for a series.
+    pub fn set_custom_cover(&mut self, id: i64, path: PathBuf) {
+        if self.record(id).is_none() {
+            return;
+        }
+        let apply = move |s: &mut State, answer: Result<Vec<u8>, String>| match answer {
+            Ok(encoded) => {
+                cache::write_atomic(&store::custom_cover_path(id), &encoded);
+                if let Some(record) = s.records.get_mut(&id) {
+                    record.custom_cover = true;
+                }
+                s.images.invalidate_custom_cover(id);
+                s.save_record(id);
+                s.say("Cover updated");
+            }
+            Err(why) => s.say(format!("Couldn't use that image: {why}")),
+        };
+        let work = move || {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            picture::encode_cover(&bytes, 680)
+        };
+        if self.handle.is_none() {
+            apply(self, work());
+            return;
+        }
+        self.task(move |_| work(), apply);
+    }
+
+    /// Restores the site's original cover for a series.
+    pub fn reset_custom_cover(&mut self, id: i64) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        record.custom_cover = false;
+        self.images.invalidate_custom_cover(id);
+        self.save_record(id);
+        let path = store::custom_cover_path(id);
+        if self.handle.is_none() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            self.task(move |_| drop(std::fs::remove_file(path)), |_, ()| {});
+        }
+        self.say("Original cover restored");
+    }
+
+    pub fn set_cover_effect(&mut self, id: i64, effect: CoverEffect) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        record.cover_effect = effect;
+        self.save_record(id);
+    }
+
+    pub fn set_hide_from_home(&mut self, id: i64, hide: bool) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        record.hide_from_home = hide;
+        self.save_record(id);
+    }
+
+    pub fn set_hide_from_library(&mut self, id: i64, hide: bool) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        record.hide_from_library = hide;
+        self.save_record(id);
+        if !hide && self.show_hidden && !self.records.values().any(|r| r.in_library && r.hide_from_library) {
+            self.show_hidden = false;
+        }
+    }
+
+    /// Resets custom title, custom cover, cover effect, and visibility toggles for a series.
+    pub fn reset_customization(&mut self, id: i64) {
+        let Some(record) = self.records.get_mut(&id) else { return };
+        let had_cover = record.custom_cover;
+        record.custom_title = None;
+        record.custom_cover = false;
+        record.cover_effect = CoverEffect::Normal;
+        record.hide_from_home = false;
+        record.hide_from_library = false;
+        if let Some(c) = &mut self.customizing {
+            if c.series == id {
+                c.title = TextEdit::new("");
+            }
+        }
+        if had_cover {
+            self.images.invalidate_custom_cover(id);
+            let path = store::custom_cover_path(id);
+            if self.handle.is_none() {
+                let _ = std::fs::remove_file(path);
+            } else {
+                self.task(move |_| drop(std::fs::remove_file(path)), |_, ()| {});
+            }
+        }
+        self.save_record(id);
+        if self.show_hidden && !self.records.values().any(|r| r.in_library && r.hide_from_library) {
+            self.show_hidden = false;
+        }
+        self.say("Appearance reset to default");
+    }
+
     // --- lists ---------------------------------------------------------------------------------
 
     /// The library as the library screen shows it.
@@ -174,21 +298,32 @@ impl State {
         let words = self.library_query.text.trim().to_lowercase();
         let matches = |r: &&Record| {
             words.is_empty()
+                || r.display_title().to_lowercase().contains(&words)
                 || r.manga.title.to_lowercase().contains(&words)
                 || r.manga.alt_titles.iter().any(|t| t.to_lowercase().contains(&words))
         };
         let mut list: Vec<&Record> = self
             .records
             .values()
-            .filter(|r| r.in_library && self.shelf.is_none_or(|shelf| r.shelf == shelf))
+            .filter(|r| {
+                if !r.in_library {
+                    return false;
+                }
+                if self.show_hidden {
+                    r.hide_from_library
+                } else {
+                    !r.hide_from_library && self.shelf.is_none_or(|shelf| r.shelf == shelf)
+                }
+            })
             .filter(matches)
             .collect();
-        list.sort_by_cached_key(|r| r.manga.title.to_lowercase());
+        list.sort_by_cached_key(|r| r.display_title().to_lowercase());
         match self.settings.sort {
             LibrarySort::Title => {}
             LibrarySort::LastRead => list.sort_by_cached_key(|r| {
                 std::cmp::Reverse(r.last.as_ref().map_or(0, |p| p.at).max(r.added))
             }),
+            LibrarySort::Updated => list.sort_by_cached_key(|r| std::cmp::Reverse(r.latest())),
             LibrarySort::Unread => list.sort_by_cached_key(|r| std::cmp::Reverse(r.unread())),
             LibrarySort::Added => list.sort_by_key(|r| std::cmp::Reverse(r.added)),
         }
@@ -202,10 +337,10 @@ impl State {
         list
     }
 
-    /// Series in the library with chapters that came out since they were opened.
+    /// Series in the library with new chapters that are still to be read.
     pub fn with_new(&self) -> Vec<&Record> {
         let mut list: Vec<&Record> =
-            self.records.values().filter(|r| r.in_library && !r.fresh.is_empty()).collect();
+            self.records.values().filter(|r| r.in_library && r.news() > 0).collect();
         list.sort_by_cached_key(|r| {
             let newest = r.manga.chapters.iter().filter(|c| r.fresh.contains(&c.id)).map(|c| c.date).max();
             (std::cmp::Reverse(newest), r.manga.title.clone())
@@ -250,14 +385,20 @@ impl State {
         if self.handle.is_none() {
             return;
         }
-        let ids: Vec<i64> = series.iter().map(|m| m.id).collect();
+        // What is new since an earlier check is not told again.
+        let before: Vec<_> =
+            series.iter().filter_map(|m| Some((m.id, self.record(m.id)?.fresh.clone()))).collect();
         self.checking = Some((0, series.len()));
         self.settings.checked_at = now_ms();
         self.save_settings();
         self.read_all_series(series, |s| &mut s.checking, move |s| {
             s.checking = None;
-            let (series, chapters) =
-                ids.iter().filter_map(|id| s.record(*id)).filter(|r| !r.fresh.is_empty()).fold((0, 0), |(n, c), r| (n + 1, c + r.fresh.len()));
+            let (mut series, mut chapters) = (0, 0);
+            for (id, before) in &before {
+                let new = s.record(*id).map_or(0, |r| r.fresh.difference(before).count());
+                series += usize::from(new > 0);
+                chapters += new;
+            }
             if chapters > 0 {
                 s.say(format!("{} in {}", count(chapters, "new chapter"), count(series, "series")));
             } else if asked {
@@ -480,6 +621,11 @@ mod tests {
         s.mark_up_to(2, 204);
         s.settings.sort = LibrarySort::Unread;
         assert_eq!(titles(&s), ["Beta", "Alpha"]);
+        s.settings.sort = LibrarySort::Updated;
+        s.records.get_mut(&1).unwrap().updated = 9;
+        s.records.get_mut(&2).unwrap().updated = 5;
+        let dated = s.records.values().any(|r| r.manga.chapters.iter().any(|c| c.date > 0));
+        assert!(!dated && titles(&s) == ["Beta", "Alpha"]);
         s.library_query = TextEdit::new("alp");
         assert_eq!(titles(&s), ["Alpha"]);
         s.library_query = TextEdit::new("");

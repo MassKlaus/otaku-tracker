@@ -290,7 +290,11 @@ impl State {
         self.menu = None;
         if self.reading.as_ref().is_some_and(|r| r.series == series) {
             self.music.held = false;
-            self.play_for_reading();
+            match self.music_of(series) {
+                None => {}
+                Some(SILENCE) => self.pause_music(),
+                Some(id) => self.play_playlist(id),
+            }
         }
     }
 

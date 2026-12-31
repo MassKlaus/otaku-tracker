@@ -1,4 +1,5 @@
-//! Brings over what was read on a phone, from a backup of Futon or Kotatsu. Both use the same
+//! Brings over what was read on a phone, from a backup of Futon, Kotatsu or this app's own phone
+//! version. All use the same
 //! parsers as this app, so their series and chapters have the same ids here.
 
 use std::collections::HashMap;
@@ -10,10 +11,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::app::State;
-use crate::backup::Why;
+use crate::backup::{self, Why};
+use crate::cache;
+use crate::categories::Category;
 use crate::library::count;
 use crate::model::{Manga, Tag};
-use crate::store::{Place, Record, Shelf};
+use crate::store::{self, Place, Record, Shelf};
 
 /// No list in a backup is near this size, so a file that claims to be is not one.
 const MOST: u64 = 256 * 1024 * 1024;
@@ -82,6 +85,11 @@ pub struct Backup {
     pub history: Vec<(Manga, Place, u64)>,
     /// With the category each is in.
     pub favourites: Vec<(Manga, String, u64)>,
+    /// From this app on a phone, which knows everything about a series.
+    pub records: Vec<Record>,
+    /// The names of that phone's own categories.
+    pub categories: Vec<Category>,
+    pub pictures: Vec<(String, Vec<u8>)>,
 }
 
 fn series(m: TheirManga) -> Manga {
@@ -126,6 +134,15 @@ fn place(h: &TheirHistory) -> Place {
 pub fn read(path: &Path) -> Result<Backup, String> {
     let file = File::open(path).map_err(|e| format!("The backup can't be opened: {e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|_| "This isn't a backup of Futon or Kotatsu".to_string())?;
+    if zip.by_name(backup::MARK).is_ok() {
+        let saved = backup::read(path)?;
+        return Ok(Backup {
+            records: saved.records,
+            categories: saved.settings.map_or(Vec::new(), |s| s.categories),
+            pictures: saved.pictures,
+            ..Default::default()
+        });
+    }
     let mut list = |name: &str| -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         zip.by_name(name).ok()?.take(MOST).read_to_end(&mut bytes).ok()?;
@@ -156,6 +173,36 @@ fn entries<T: DeserializeOwned>(bytes: Option<Vec<u8>>) -> Result<Vec<T>, String
 }
 
 impl Record {
+    /// Takes what the same series has on another device. Nothing gets unread or lost by it.
+    fn join(&mut self, other: Record) {
+        if other.in_library && !self.in_library {
+            (self.in_library, self.shelf, self.added) = (true, other.shelf, other.added);
+        }
+        if other.fetched > self.fetched && !other.manga.chapters.is_empty() {
+            self.manga.refresh(other.manga);
+            self.fetched = other.fetched;
+        }
+        let at = |last: &Option<Place>| last.as_ref().map_or(0, |p| p.at);
+        if at(&other.last) > at(&self.last) {
+            self.last = other.last;
+        }
+        self.read.extend(other.read);
+        self.fresh.extend(other.fresh);
+        self.fresh.retain(|id| !self.read.contains(id));
+        self.updated = self.updated.max(other.updated);
+        for mark in other.marks {
+            if self.marks.iter().all(|m| m.id != mark.id) {
+                self.marks.push(mark);
+            }
+        }
+        self.marks.sort_by_key(|m| m.id);
+        for genre in other.genres {
+            if !self.genres.contains(&genre) {
+                self.genres.push(genre);
+            }
+        }
+    }
+
     /// Marks what was read elsewhere, once the chapters are known. Nothing gets unread by it.
     pub fn catch_up(&mut self) {
         if self.manga.chapters.is_empty() {
@@ -233,6 +280,36 @@ impl State {
             }
             touched.push(id);
         }
+        for mut theirs in backup.records.into_iter().filter(Record::is_kept) {
+            // The phone counts its own categories and playlists; only the names mean something here.
+            if let Shelf::Own(own) = theirs.shelf {
+                let name = backup.categories.iter().find(|c| c.id == own).map(|c| c.name.clone());
+                theirs.shelf = name.map_or(Shelf::Reading, |name| self.shelf_for(&name));
+            }
+            (theirs.music, theirs.downloads) = (None, false);
+            let id = theirs.manga.id;
+            match self.records.get_mut(&id).filter(|r| r.is_kept()) {
+                Some(ours) => {
+                    let before = ours.last.as_ref().map_or(0, |p| p.at);
+                    ours.join(theirs);
+                    ahead += usize::from(ours.last.as_ref().map_or(0, |p| p.at) > before);
+                }
+                None => {
+                    self.records.insert(id, theirs);
+                    new += 1;
+                }
+            }
+            touched.push(id);
+        }
+        let pictures = backup.pictures;
+        self.task(
+            move |_| {
+                let folder = store::data_dir().join("marks");
+                let new = pictures.iter().filter(|(name, _)| !folder.join(name).exists());
+                new.for_each(|(name, bytes)| cache::write_atomic(&folder.join(name), bytes));
+            },
+            |_, ()| {},
+        );
         touched.sort_unstable();
         touched.dedup();
         touched.iter().for_each(|id| self.save_record(*id));
@@ -323,6 +400,37 @@ mod tests {
         let before = r.clone();
         s.take_backup(read(&backup(&[("history", HISTORY)])).unwrap());
         assert_eq!(s.records[&5], before);
+    }
+
+    #[test]
+    fn the_phone_version_of_this_app_is_joined() {
+        let mut s = State::empty();
+        let base = Record { manga: Manga { id: 5, chapters: chapters(), ..Default::default() }, ..Default::default() };
+        let place = |chapter, at| Some(Place { chapter, at, ..Default::default() });
+        let ours = Record { in_library: true, last: place(52, 10), read: [51].into(), ..base.clone() };
+        s.records.insert(5, ours);
+        let theirs = Record {
+            in_library: true,
+            shelf: Shelf::Own(7),
+            last: place(54, 20),
+            read: [51, 52, 53].into(),
+            music: Some(3),
+            ..base.clone()
+        };
+        let other = Record { manga: Manga { id: 6, ..base.manga.clone() }, ..theirs.clone() };
+        let categories = vec![Category { id: 7, name: "On the train".into() }];
+        let take = |s: &mut State| {
+            let records = vec![theirs.clone(), other.clone()];
+            s.take_backup(Backup { records, categories: categories.clone(), ..Default::default() });
+        };
+        take(&mut s);
+        let r = s.records[&5].clone();
+        assert_eq!((r.last.as_ref().unwrap().chapter, r.read.len(), r.shelf), (54, 3, Shelf::Reading));
+        assert_eq!(s.shelf_label(s.records[&6].shelf), "On the train");
+        assert_eq!(s.records[&6].music, None);
+        s.records.get_mut(&5).unwrap().last = place(55, 30);
+        take(&mut s);
+        assert_eq!(s.records[&5].last.as_ref().unwrap().chapter, 55, "the later place stays");
     }
 
     #[test]

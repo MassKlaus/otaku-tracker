@@ -39,6 +39,54 @@ pub fn data_dir() -> PathBuf {
     base().join("data")
 }
 
+/// Where a series' custom cover image is stored on disk.
+pub fn custom_cover_path(id: i64) -> PathBuf {
+    data_dir().join("covers").join(format!("{id}.jpg"))
+}
+
+/// How a series' cover is styled on the home screen, library, and elsewhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CoverEffect {
+    #[default]
+    Normal,
+    /// Soft frosted blur.
+    Blur,
+    /// Strong blur so artwork details cannot be made out.
+    HeavyBlur,
+    /// Retro mosaic pixelation.
+    Pixelate,
+    /// Darkened and desaturated stealth look.
+    Dim,
+    /// Clean black and white.
+    Grayscale,
+    /// Hides the cover artwork completely, showing only a monogram tile.
+    Hidden,
+}
+
+impl CoverEffect {
+    pub const ALL: [CoverEffect; 7] = [
+        CoverEffect::Normal,
+        CoverEffect::Blur,
+        CoverEffect::HeavyBlur,
+        CoverEffect::Pixelate,
+        CoverEffect::Dim,
+        CoverEffect::Grayscale,
+        CoverEffect::Hidden,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CoverEffect::Normal => "Normal",
+            CoverEffect::Blur => "Blur",
+            CoverEffect::HeavyBlur => "Heavy blur",
+            CoverEffect::Pixelate => "Pixelate",
+            CoverEffect::Dim => "Dim",
+            CoverEffect::Grayscale => "Grayscale",
+            CoverEffect::Hidden => "Hidden",
+        }
+    }
+}
+
 /// How a chapter is laid out while reading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadMode {
@@ -173,9 +221,12 @@ pub struct Record {
     pub last: Option<Place>,
     #[serde(default)]
     pub read: BTreeSet<i64>,
-    /// Chapters that came out since the series was last opened.
+    /// Chapters that came out since the series was added or first read, and weren't opened yet.
     #[serde(default)]
     pub fresh: BTreeSet<i64>,
+    /// When new chapters were last found, for sites that don't date them.
+    #[serde(default)]
+    pub updated: u64,
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
@@ -201,11 +252,44 @@ pub struct Record {
     /// Its bookmarks, the oldest first.
     #[serde(default)]
     pub marks: Vec<Mark>,
+    /// A custom display name chosen by the reader, shown instead of the site's title.
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    /// Whether the reader set a local custom cover image (`data/covers/<id>.jpg`).
+    #[serde(default)]
+    pub custom_cover: bool,
+    /// Visual effect applied to this series' cover on Home, Library, and elsewhere.
+    #[serde(default)]
+    pub cover_effect: CoverEffect,
+    /// Hides this series from the Home screen without losing reading history.
+    #[serde(default)]
+    pub hide_from_home: bool,
+    /// Hides this series from normal Library shelves (still reachable via the Hidden filter).
+    #[serde(default)]
+    pub hide_from_library: bool,
 }
 
 impl Record {
     pub fn new(manga: Manga) -> Self {
         Record { manga, ..Default::default() }
+    }
+
+    /// The title to display to the reader: their custom name if set, else the site's title.
+    pub fn display_title(&self) -> &str {
+        self.custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&self.manga.title)
+    }
+
+    /// Whether the reader customized this series' name, cover, effect, or visibility.
+    pub fn is_customized(&self) -> bool {
+        self.custom_title.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || self.custom_cover
+            || self.cover_effect != CoverEffect::Normal
+            || self.hide_from_home
+            || self.hide_from_library
     }
 
     /// Whether it is worth a file: a series that was only looked at is not.
@@ -217,6 +301,7 @@ impl Record {
             || !self.genres.is_empty()
             || !self.read.is_empty()
             || !self.marks.is_empty()
+            || self.is_customized()
     }
 
     pub fn branch(&self) -> String {
@@ -234,6 +319,30 @@ impl Record {
 
     pub fn is_read(&self, chapter: i64) -> bool {
         self.read.contains(&chapter)
+    }
+
+    /// Whether a chapter should be shown as read in the chapter list: either explicitly marked
+    /// read, finished, at or before the latest read chapter, or before the chapter currently open.
+    pub fn is_chapter_seen(&self, chapter: i64) -> bool {
+        if self.is_read(chapter) || self.last.as_ref().is_some_and(|p| p.chapter == chapter && p.done) {
+            return true;
+        }
+        let chapters = self.chapters();
+        let Some(pos) = chapters.iter().position(|c| c.id == chapter) else {
+            return false;
+        };
+        let reached = chapters.iter().rposition(|c| {
+            self.is_read(c.id) || self.last.as_ref().is_some_and(|p| p.chapter == c.id && p.done)
+        });
+        if reached.is_some_and(|at| pos <= at) {
+            return true;
+        }
+        if let Some(open_pos) = self.last.as_ref().and_then(|p| chapters.iter().position(|c| c.id == p.chapter)) {
+            if pos < open_pos {
+                return true;
+            }
+        }
+        false
     }
 
     /// The chapter to open when the reader says "continue", and the page to open it on.
@@ -265,6 +374,21 @@ impl Record {
         chapters.len() - reached.map_or(0, |at| at + 1)
     }
 
+    /// The new chapters that are still to be read: not the ones that were read past.
+    pub fn news(&self) -> usize {
+        if self.fresh.is_empty() {
+            return 0;
+        }
+        let chapters = self.chapters();
+        chapters[chapters.len() - self.unread()..].iter().filter(|c| self.fresh.contains(&c.id)).count()
+    }
+
+    /// When its newest chapter came out, or was found if the site doesn't say. 0 when not known.
+    pub fn latest(&self) -> u64 {
+        let newest = self.chapters().iter().map(|c| c.date).max().unwrap_or(0);
+        if newest > 0 { newest as u64 } else { self.updated }
+    }
+
     /// Takes a fresh read of the site, and notes which chapters are new.
     pub fn absorb(&mut self, manga: Manga, now: u64) -> usize {
         let known: BTreeSet<i64> = self.manga.chapters.iter().map(|c| c.id).collect();
@@ -285,6 +409,9 @@ impl Record {
             .filter(|c| !numbers.iter().any(|(b, n)| *b == c.branch && *n == c.real_number()))
             .map(|c| c.id)
             .collect();
+        if !new.is_empty() {
+            self.updated = now;
+        }
         self.fresh.extend(&new);
         new.len()
     }
@@ -297,6 +424,18 @@ impl Record {
         other.mode = self.mode;
         other.music = self.music;
         other.genres = self.genres.clone();
+        other.custom_title = self.custom_title.clone();
+        other.cover_effect = self.cover_effect;
+        other.hide_from_home = self.hide_from_home;
+        other.hide_from_library = self.hide_from_library;
+        if self.custom_cover {
+            let from = custom_cover_path(self.manga.id);
+            let to = custom_cover_path(other.manga.id);
+            if let Ok(bytes) = std::fs::read(&from) {
+                cache::write_atomic(&to, &bytes);
+                other.custom_cover = true;
+            }
+        }
         let reached = self
             .chapters()
             .iter()
@@ -466,6 +605,20 @@ mod tests {
     }
 
     #[test]
+    fn a_new_chapter_is_news_until_it_is_read() {
+        let mut r = record(3);
+        r.in_library = true;
+        r.absorb(record(6).manga, 9);
+        assert_eq!((r.news(), r.latest()), (3, 9), "without dates, it is when they were found");
+        r.read.insert(4);
+        assert_eq!(r.news(), 2);
+        r.read.insert(6);
+        assert_eq!(r.news(), 0, "one that was read past is no news");
+        r.manga.chapters[5].date = 5;
+        assert_eq!(r.latest(), 5, "the site knows better");
+    }
+
+    #[test]
     fn moving_to_another_source_keeps_the_place() {
         let mut ours = record(10);
         ours.read.extend([1, 2, 3, 4]);
@@ -501,5 +654,35 @@ mod tests {
         assert_eq!(r.chapters().iter().map(|c| c.id).collect::<Vec<_>>(), [3, 4]);
         r.branch = Some("Gone".into());
         assert_eq!(r.chapters().len(), 2, "a translation that is gone falls back");
+    }
+
+    #[test]
+    fn customization_overrides_title_keeps_record_and_migrates() {
+        let mut r = record(2);
+        assert_eq!(r.display_title(), "T");
+        assert!(!r.is_kept());
+        r.custom_title = Some("  Discreet Name  ".into());
+        r.cover_effect = CoverEffect::HeavyBlur;
+        r.hide_from_home = true;
+        r.hide_from_library = true;
+        assert_eq!(r.display_title(), "Discreet Name");
+        assert!(r.is_customized() && r.is_kept());
+        let mut other = record(2);
+        other.manga.id = 99;
+        r.migrate_to(&mut other);
+        assert_eq!(other.display_title(), "Discreet Name");
+        assert_eq!(other.cover_effect, CoverEffect::HeavyBlur);
+        assert!(other.hide_from_home && other.hide_from_library);
+    }
+
+    #[test]
+    fn chapters_below_the_latest_read_or_open_count_as_seen() {
+        let mut r = record(10);
+        r.last = place(5, 2, 10);
+        assert!(r.is_chapter_seen(1) && r.is_chapter_seen(4));
+        assert!(!r.is_chapter_seen(5) && !r.is_chapter_seen(6));
+        r.read.insert(7);
+        assert!(r.is_chapter_seen(6) && r.is_chapter_seen(7));
+        assert!(!r.is_chapter_seen(8));
     }
 }

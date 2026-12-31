@@ -298,7 +298,13 @@ fn a_playlist_is_named_shaped_and_played() {
 fn music_is_chosen_in_the_reader() {
     let mut rt = open("reader-music");
     let series = rt.state.reading.as_ref().unwrap().series;
-    press(&mut rt, "music-2");
+    // Switching playlists from the reader dropdown works even when auto-start with chapters is off.
+    rt.update(|s, _| s.music.saved.with_reading = false);
+    press(&mut rt, "reader-playlist-trigger");
+    assert_eq!(rt.state.menu, Some("reader-playlist"));
+    // Options: 0 = Auto, 1 = No music, 2 = playlist 1, 3 = playlist 2.
+    press(&mut rt, "option3");
+    assert_eq!(rt.state.menu, None);
     assert_eq!(rt.state.record(series).unwrap().music, Some(2));
     assert_eq!(rt.state.music.now.as_ref().unwrap().playlist, 2);
     key(&mut rt, Key::Text("m".into()));
@@ -521,4 +527,95 @@ fn downloads_have_a_side_for_each() {
     press(&mut rt, "stored-anime-301");
     press(&mut rt, "kept-301-2-Sub");
     assert_eq!(rt.state.screen, Screen::Watch);
+}
+
+#[test]
+fn covers_can_have_the_latest_update_first() {
+    let order = |rt: &Runtime<State>, prefix: &str, ids: &[i64]| {
+        let mut at: Vec<_> =
+            ids.iter().filter_map(|id| rt.find(&format!("{prefix}-{id}")).map(|(x, y)| (y as i32, x as i32, *id))).collect();
+        at.sort_unstable();
+        at.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
+    };
+    // The next episodes come in 6, 1, 5 and 3 days, so their last ones came in this order.
+    let mut rt = open("home-anime-updated");
+    assert!(rt.find("continue-anime").is_some(), "the last one watched stays on top");
+    assert_eq!(order(&rt, "home-anime", &[301, 302]), [302, 301]);
+    rt.update(|s, _| s.settings.home_order = crate::settings::Order::Last);
+    settle(&mut rt);
+    assert_eq!(order(&rt, "home-anime", &[301, 302]), [301, 302]);
+}
+
+#[test]
+fn a_new_chapter_stays_marked_until_it_is_read() {
+    let mut rt = open("library");
+    let (id, new) = rt.state.with_new().first().map(|r| (r.manga.id, r.news())).expect("one has news");
+    rt.update(move |s, _| s.open_series(id));
+    settle(&mut rt);
+    assert_eq!(rt.state.record(id).unwrap().news(), new, "looking at the series is not reading it");
+    let last = rt.state.record(id).unwrap().chapters().last().unwrap().id;
+    rt.update(move |s, _| s.mark_up_to(id, last));
+    assert_eq!(rt.state.record(id).unwrap().news(), 0);
+}
+
+#[test]
+fn history_can_be_removed_from_home() {
+    let mut rt = open("home");
+    let before: Vec<i64> = rt.state.history().iter().map(|r| r.manga.id).collect();
+    assert!(before.len() >= 2);
+    let second = before[1];
+    press(&mut rt, &format!("home-forget-{second}"));
+    assert!(rt.state.record(second).unwrap().last.is_none());
+    let first = before[0];
+    press(&mut rt, "now-forget");
+    assert!(rt.state.record(first).unwrap().last.is_none());
+}
+
+#[test]
+fn series_appearance_and_visibility_can_be_customized() {
+    let mut rt = open("series");
+    press(&mut rt, "customize");
+    assert!(rt.state.customizing.is_some());
+    rt.update(|s, _| {
+        s.customizing.as_mut().unwrap().title = rune::TextEdit::new("Secret Study Notes");
+    });
+    settle(&mut rt);
+    press(&mut rt, "effect-HeavyBlur");
+    press(&mut rt, "custom-hide-home");
+    press(&mut rt, "custom-hide-library");
+    press(&mut rt, "customize-done");
+    assert!(rt.state.customizing.is_none());
+    let r = rt.state.record(2).unwrap();
+    assert_eq!(r.display_title(), "Secret Study Notes");
+    assert_eq!(r.cover_effect, crate::store::CoverEffect::HeavyBlur);
+    assert!(r.hide_from_home && r.hide_from_library);
+
+    // Hidden from Home screen even though it has history.
+    press(&mut rt, "tab-home");
+    assert!(rt.find("home-2").is_none());
+
+    // Hidden from normal Library shelves, but reachable under the Hidden chip.
+    press(&mut rt, "tab-library");
+    assert!(rt.find("library-2").is_none());
+    press(&mut rt, "shelf-hidden");
+    assert!(rt.find("library-2").is_some());
+
+    // Resetting restores defaults.
+    press(&mut rt, "library-2");
+    press(&mut rt, "customize");
+    press(&mut rt, "customize-reset");
+    press(&mut rt, "customize-done");
+    let r = rt.state.record(2).unwrap();
+    assert!(!r.is_customized());
+    assert_eq!(r.cover_effect, crate::store::CoverEffect::Normal);
+}
+
+#[test]
+fn reader_can_jump_to_series_page() {
+    let mut rt = open("home");
+    let first = rt.state.history()[0].manga.id;
+    press(&mut rt, "continue");
+    assert_eq!(rt.state.screen, Screen::Reader);
+    press(&mut rt, "reader-series");
+    assert_eq!(rt.state.screen, Screen::Series(first));
 }

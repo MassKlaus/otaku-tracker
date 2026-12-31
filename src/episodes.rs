@@ -262,7 +262,8 @@ impl State {
     pub fn play_episode_of(&mut self, title: Title, episode: String, mode: AudioMode) {
         let id = title.id;
         self.anime.details.entry(id).or_insert(title);
-        self.watch_anime_episode_at(id, episode, mode, 0.0);
+        let start = self.anime.place(id, &episode);
+        self.watch_anime_episode_at(id, episode, mode, start);
     }
 
     pub fn delete_episodes(&mut self, id: i64, episodes: Vec<(String, AudioMode)>) {

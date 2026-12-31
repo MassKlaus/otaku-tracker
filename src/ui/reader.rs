@@ -14,7 +14,7 @@ use crate::store::ReadMode;
 /// The room between pages in `ReadMode::Spaced`.
 const GAP: f32 = 16.0;
 
-pub fn view(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(reading) = &s.reading else { return el() };
     let strip = s.mode().is_strip();
     let room = cx.window_layout("reader").map_or([1180.0, 800.0], |r| [r[2], r[3]]);
@@ -50,7 +50,7 @@ pub fn view(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
             whole = whole.child(layouts(s, k));
         }
         if s.music.panel {
-            whole = whole.child(super::music::panel(s, k, reading.series));
+            whole = whole.child(super::music::panel(s, k, reading.series, layer));
         }
     } else {
         // How far along the chapter is, without the bars.
@@ -91,7 +91,7 @@ fn panel(k: &Kit, bar: El) -> El {
 }
 
 fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
-    let title = s.record(reading.series).map_or("", |r| r.manga.title.as_str());
+    let title = s.record(reading.series).map_or("", |r| r.display_title());
     let mut bar = row()
         .pin(Some(0.0), Some(0.0), Some(0.0), None)
         .h(58.0)
@@ -101,9 +101,20 @@ fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
         .child(tool(k, "reader-back", &icons::BACK, "Close the chapter (Esc)", State::close_reader))
         .child(
             col()
+                .key("reader-title")
+                .role("button")
+                .label(format!("Open {title}"))
+                .help("Open series page")
+                .focusable(true)
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(1.0)
+                .px(8.0)
+                .py(4.0)
+                .radius(8.0)
+                .hover(k.c.hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(open_series_from_reader)
                 .child(words(reading.chapter.label(), 14.0, 620.0, k.c.text_base).truncate())
                 .child(quiet(k, title).truncate()),
         );
@@ -134,6 +145,7 @@ fn top_bar(s: &State, k: &Kit, reading: &Reading) -> El {
     bar = bar
         .child(step("chapter-prev", "Previous", "Previous chapter (P)", -1))
         .child(step("chapter-next", "Next chapter", "Next chapter (N)", 1))
+        .child(tool(k, "reader-series", &icons::INFO, "Open series page", open_series_from_reader))
         .child(tool(k, "reader-library", heart, keep, keep_series))
         .child(tool(k, "reader-mark", if marked { &icons::MARKED } else { &icons::MARK }, "Bookmark this page (B)", State::toggle_mark))
         .child(tool(k, "reader-music", &icons::MUSIC, "Music (M to pause it)", |s| s.music.panel = !s.music.panel))
@@ -149,6 +161,12 @@ fn keep_series(s: &mut State) {
     if let Some(series) = s.reading.as_ref().map(|r| r.series) {
         s.toggle_library(series);
     }
+}
+
+fn open_series_from_reader(s: &mut State) {
+    let Some(series) = s.reading.as_ref().map(|r| r.series) else { return };
+    s.close_reader();
+    s.open_series(series);
 }
 
 fn bottom_bar(s: &State, k: &Kit, reading: &Reading, strip: bool) -> El {

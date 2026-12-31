@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0). Leave empty to use v<Cargo.toml version>.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          $pkgVer = ([regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ('${{ inputs.tag }}' -ne '') {
+            $tag = '${{ inputs.tag }}'
+          } else {
+            $tag = "v$pkgVer"
+          }
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Building release $tag (version $ver)"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build bridge JAR
+        shell: pwsh
+        working-directory: bridge
+        run: |
+          if (Test-Path .\gradlew.bat) {
+            .\gradlew.bat shadowJar --console=plain
+          } else {
+            gradle shadowJar --console=plain
+          }
+
+      - name: Build Otaku Tracker (release)
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Assemble dist, Java runtime, and FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $PWD 'dist'
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force $dist | Out-Null
+
+          Copy-Item 'target\release\otaku-tracker.exe' $dist
+          Copy-Item 'bridge\dist\otaku-bridge.jar' $dist
+
+          # Minimal jlink Java runtime
+          $modules = 'java.base,java.desktop,java.instrument,java.logging,java.management,java.naming,' +
+              'java.net.http,java.scripting,java.sql,java.xml,jdk.charsets,jdk.crypto.ec,jdk.unsupported,jdk.zipfs'
+          $jlink = Join-Path $env:JAVA_HOME 'bin\jlink.exe'
+          & $jlink --add-modules $modules --strip-debug --no-header-files --no-man-pages --compress zip-6 --output (Join-Path $dist 'runtime')
+          if ($LASTEXITCODE) { throw 'jlink failed' }
+
+          # Download Windows FFmpeg essentials (ffmpeg.exe + ffprobe.exe)
+          $ffZip = Join-Path $env:RUNNER_TEMP 'ffmpeg-release-essentials.zip'
+          $ffTmp = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath $ffTmp -Force
+          $ffDir = Join-Path $dist 'ffmpeg'
+          New-Item -ItemType Directory -Force $ffDir | Out-Null
+          Get-ChildItem -Path $ffTmp -Recurse -Include 'ffmpeg.exe','ffprobe.exe' | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $ffDir $_.Name)
+          }
+          if (-not (Test-Path (Join-Path $ffDir 'ffmpeg.exe')) -or -not (Test-Path (Join-Path $ffDir 'ffprobe.exe'))) {
+            throw 'ffmpeg.exe or ffprobe.exe missing after extraction'
+          }
+
+      - name: Package 7z bundles, delta zips, and manifest.json
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $PWD 'dist'
+          $out = Join-Path $PWD 'release-assets'
+          if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+          New-Item -ItemType Directory -Force $out | Out-Null
+
+          function Sha256File([string]$Path) {
+            (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+
+          function Sha256String([string]$Text) {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+            ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+          }
+
+          function Sha256Dir([string]$Dir) {
+            $base = (Resolve-Path $Dir).Path.TrimEnd('\', '/')
+            $lines = Get-ChildItem -Path $base -Recurse -File | Sort-Object FullName | ForEach-Object {
+              $rel = $_.FullName.Substring($base.Length + 1).Replace('\', '/')
+              "$rel`:$(Sha256File $_.FullName)"
+            }
+            Sha256String (($lines -join "`n") + "`n")
+          }
+
+          # 1. Full 7z (with ffmpeg) and Lite 7z (without ffmpeg)
+          Push-Location $dist
+          try {
+            & 7z a -t7z -mx=7 (Join-Path $out 'otaku-tracker-win64-full.7z') otaku-tracker.exe otaku-bridge.jar runtime ffmpeg
+            if ($LASTEXITCODE) { throw '7z full failed' }
+            & 7z a -t7z -mx=7 (Join-Path $out 'otaku-tracker-win64-lite.7z') otaku-tracker.exe otaku-bridge.jar runtime
+            if ($LASTEXITCODE) { throw '7z lite failed' }
+
+            # 2. Individual component delta zips for the in-app updater
+            & 7z a -tzip -mx=7 (Join-Path $out 'app-win64.zip') otaku-tracker.exe
+            if ($LASTEXITCODE) { throw 'zip app failed' }
+            & 7z a -tzip -mx=7 (Join-Path $out 'bridge.zip') otaku-bridge.jar
+            if ($LASTEXITCODE) { throw 'zip bridge failed' }
+            & 7z a -tzip -mx=7 (Join-Path $out 'runtime-win64.zip') runtime
+            if ($LASTEXITCODE) { throw 'zip runtime failed' }
+            & 7z a -tzip -mx=7 (Join-Path $out 'ffmpeg-win64.zip') ffmpeg
+            if ($LASTEXITCODE) { throw 'zip ffmpeg failed' }
+          } finally { Pop-Location }
+
+          # 3. Compute content hashes + archive hashes for manifest.json
+          $appContentHash = Sha256File (Join-Path $dist 'otaku-tracker.exe')
+          $bridgeContentHash = Sha256File (Join-Path $dist 'otaku-bridge.jar')
+          $runtimeContentHash = Sha256Dir (Join-Path $dist 'runtime')
+          $ffmpegContentHash = Sha256String (
+            "ffmpeg.exe:$(Sha256File (Join-Path $dist 'ffmpeg\ffmpeg.exe'))`n" +
+            "ffprobe.exe:$(Sha256File (Join-Path $dist 'ffmpeg\ffprobe.exe'))`n"
+          )
+
+          $baseUrl = "https://github.com/$env:REPO/releases/download/$env:RELEASE_TAG"
+          function ComponentEntry([string]$Asset, [string]$ContentHash) {
+            $p = Join-Path $out $Asset
+            [ordered]@{
+              asset = $Asset
+              url = "$baseUrl/$Asset"
+              sha256 = Sha256File $p
+              content_sha256 = $ContentHash
+              size = (Get-Item $p).Length
+            }
+          }
+
+          $manifest = [ordered]@{
+            version = $env:RELEASE_VERSION
+            tag = $env:RELEASE_TAG
+            components = [ordered]@{
+              app = ComponentEntry 'app-win64.zip' $appContentHash
+              bridge = ComponentEntry 'bridge.zip' $bridgeContentHash
+              runtime = ComponentEntry 'runtime-win64.zip' $runtimeContentHash
+              ffmpeg = ComponentEntry 'ffmpeg-win64.zip' $ffmpegContentHash
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $out 'manifest.json') -Encoding UTF8
+          Get-Content (Join-Path $out 'manifest.json')
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Otaku Tracker ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/manifest.json
+            release-assets/otaku-tracker-win64-full.7z
+            release-assets/otaku-tracker-win64-lite.7z
+            release-assets/app-win64.zip
+            release-assets/bridge.zip
+            release-assets/runtime-win64.zip
+            release-assets/ffmpeg-win64.zip

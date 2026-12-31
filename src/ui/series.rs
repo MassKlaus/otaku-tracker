@@ -2,20 +2,20 @@
 
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, TextEdit, Tx, col, el, row};
-use rune_kit::{ButtonVariant, Dialog, Kit, Select};
+use rune::{El, FileDialogOptions, FileDialogResult, GrowthSpec, TextEdit, Tx, col, el, row};
+use rune_kit::{ButtonVariant, Dialog, Kit, Select, Switch, TextInput};
 
 use super::{
-    ago, busy, button, chip, cover, date, empty, facts, field, header, icon_button, icons, open_link, primary,
-    quiet, scroll, section, trouble, words,
+    ago, busy, button, chip, cover_styled, date, empty, facts, field, header, icon_button, icons, open_link, primary,
+    quiet, record_cover, scroll, section, trouble, words,
 };
 use crate::app::{Act, Screen, State};
 use crate::cache::{self, ChapterDiskState};
 use crate::download::{JobStatus, Order};
 use crate::genres::{self, Of};
-use crate::library::{Pick, Picker, Selection, count};
+use crate::library::{Customizing, Pick, Picker, Selection, count};
 use crate::model::{Chapter, language_name};
-use crate::store::{Record, Shelf};
+use crate::store::{CoverEffect, Record, Shelf};
 
 const NOT_KEPT: &str = "Not in library";
 
@@ -33,18 +33,34 @@ pub fn view(s: &State, k: &Kit, id: i64, layer: &mut Vec<El>) -> El {
         picker(s, k, r, layer);
     }
     let url = r.manga.public_url.clone();
-    let mut actions = row().child(
-        icon_button(&icons::RELOAD, "Read the site again (F5)")
-            .disabled(s.loading.contains(&id))
-            .on_press(move |s: &mut State| s.load_series(id))
-            .build(k)
-            .key("reload"),
-    );
+    let mut actions = row()
+        .child(
+            icon_button(&icons::PENCIL, "Customize appearance")
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.open_customize(id);
+                    tx.focus("custom-title", true);
+                })
+                .build(k)
+                .key("customize"),
+        )
+        .child(
+            icon_button(&icons::SWAP, "Find on other sources")
+                .on_press(move |s: &mut State| s.go(Screen::Alternatives(id)))
+                .build(k)
+                .key("alternatives"),
+        )
+        .child(
+            icon_button(&icons::RELOAD, "Read the site again (F5)")
+                .disabled(s.loading.contains(&id))
+                .on_press(move |s: &mut State| s.load_series(id))
+                .build(k)
+                .key("reload"),
+        );
     if url.starts_with("http") {
         actions = actions.child(open_link(k, "Open site", url).key("open-site"));
     }
     let about = facts([&s.source_title(&r.manga.source), r.manga.state_label(), &r.manga.authors.join(", ")]);
-    col().w_full().h_full().child(header(s, k, r.manga.title.clone(), about, actions)).child(
+    col().w_full().h_full().child(header(s, k, r.display_title().to_string(), about, actions)).child(
         row()
             .w_full()
             .grow(1.0)
@@ -56,13 +72,10 @@ pub fn view(s: &State, k: &Kit, id: i64, layer: &mut Vec<El>) -> El {
 
 fn about_panel(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) -> El {
     let id = r.manga.id;
-    let url = if r.manga.large_cover.is_empty() { &r.manga.cover } else { &r.manga.large_cover };
-    // The small cover is there already while the large one is on its way.
-    let url = if s.images.cover(&r.manga.source, url).is_some() { url } else { &r.manga.cover };
     let place = r.last.as_ref();
     let next = r.resume().and_then(|(chapter, _)| r.manga.chapter(chapter));
     let mut panel = col().w_full().pl(28.0).pr(20.0).pb(30.0).gap(10.0).child(
-        el().w_full().pb(6.0).child(cover(s, &r.manga.source, url, &r.manga.title, 232.0, 336.0)),
+        el().w_full().pb(6.0).child(record_cover(s, r, true, 232.0, 336.0)),
     );
     if !r.manga.chapters.is_empty() {
         let label = match (place, next) {
@@ -140,14 +153,6 @@ fn about_panel(s: &State, k: &Kit, r: &Record, layer: &mut Vec<El>) -> El {
                 .build(k, layer),
         );
     }
-    panel = panel.child(
-        button("Find on other sources", &icons::SWAP)
-            .control_size(rune_kit::ControlSize::Large)
-            .on_press(move |s: &mut State| s.go(Screen::Alternatives(id)))
-            .build(k)
-            .w_full()
-            .key("alternatives"),
-    );
     if !r.manga.description.is_empty() {
         panel = panel.child(
             words(r.manga.description.clone(), 13.0, 400.0, k.c.text_muted).wrap().w_full().pt(8.0),
@@ -412,9 +417,10 @@ fn chapter(s: &State, k: &Kit, r: &Record, c: &Chapter) -> El {
     let (id, chapter) = (r.manga.id, c.id);
     let selecting = s.selection.as_ref().filter(|sel| sel.series == id);
     let ticked = selecting.is_some_and(|sel| sel.chapters.contains(&chapter));
-    let read = r.is_read(chapter);
+    let read = r.is_chapter_seen(chapter);
     let open = r.last.as_ref().filter(|p| p.chapter == chapter && !p.done);
-    let ink = if read && open.is_none() { k.c.text_faint } else { k.c.text_base };
+    let faded = read && open.is_none();
+    let ink = if faded { k.c.text_faint.alpha(0.55) } else { k.c.text_base };
     let mut line = row()
         .w_full()
         .min_h(44.0)
@@ -451,13 +457,9 @@ fn chapter(s: &State, k: &Kit, r: &Record, c: &Chapter) -> El {
             .gap(8.0)
             .items_center()
             .min_w(0.0)
-            .child(words(c.label(), 13.5, if read { 450.0 } else { 560.0 }, ink).truncate())
-            .children(s.just_new.contains(&chapter).then(|| {
-                el().px(6.0)
-                    .py(1.0)
-                    .radius(6.0)
-                    .fill(k.c.bg_accent)
-                    .child(words("New", 10.5, 650.0, rune::Color::WHITE))
+            .child(words(c.label(), 13.5, if faded { 400.0 } else { 560.0 }, ink).truncate())
+            .children((r.fresh.contains(&chapter) && !read).then(|| {
+                super::new_mark(k, "New".to_string())
             })),
     );
     let reached = open.map(|p| match p.pages {
@@ -467,11 +469,17 @@ fn chapter(s: &State, k: &Kit, r: &Record, c: &Chapter) -> El {
     let when = if c.date > 0 { date(c.date) } else { String::new() };
     let about = facts([reached.as_deref().unwrap_or(""), &when, &c.scanlator]);
     if !about.is_empty() {
-        names = names.child(words(about, 12.0, 400.0, k.c.text_faint).truncate());
+        let meta_ink = if faded { k.c.text_faint.alpha(0.5) } else { k.c.text_faint };
+        names = names.child(words(about, 12.0, 400.0, meta_ink).truncate());
     }
     line = line.child(names);
     if read {
-        line = line.child(rune::icon(&icons::CHECK, 15.0).color(k.c.icon_faint));
+        line = line.child(
+            el().size(22.0, 22.0)
+                .center()
+                .help("Read")
+                .child(rune::icon(&icons::CHECK, 15.0).color(k.c.success.icon.alpha(0.85))),
+        );
     }
     if selecting.is_some() {
         return line;
@@ -640,4 +648,187 @@ fn take(s: &mut State, id: i64, pick: Pick) {
         s.picker = None;
         s.download(id, chapters, false);
     }
+}
+
+/// The dialog to customize a series' display name, cover image, visual effect, and visibility.
+pub fn customizing(s: &State, k: &Kit, c: &Customizing, layer: &mut Vec<El>) {
+    let Some(r) = s.record(c.series) else { return };
+    let id = r.manga.id;
+    let typed = c.title.text.trim();
+    let preview_title = if typed.is_empty() { r.manga.title.as_str() } else { typed };
+    let preview_cover = cover_styled(
+        s,
+        r.custom_cover.then_some(id),
+        &r.manga.source,
+        &r.manga.cover,
+        preview_title,
+        r.cover_effect,
+        132.0,
+        191.0,
+    );
+    let preview = col()
+        .w(132.0)
+        .gap(8.0)
+        .child(preview_cover)
+        .child(words(preview_title.to_string(), 13.0, 560.0, k.c.text_base).max_lines(2).w_full())
+        .child(quiet(k, r.cover_effect.label()));
+
+    let name_input = TextInput::new(&c.title)
+        .large()
+        .width(None)
+        .label("Display name")
+        .placeholder(&r.manga.title)
+        .on_edit(|s: &mut State| match &mut s.customizing {
+            Some(c) => &mut c.title,
+            None => &mut s.library_query,
+        })
+        .on_submit(|s: &mut State, _: &mut Tx| s.save_custom_title())
+        .build(k)
+        .key("custom-title");
+
+    let mut cover_actions = row().gap(8.0).items_center().child(
+        button("Choose image", &icons::PENCIL)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                let options = FileDialogOptions { title: "Choose a cover image".into(), ..Default::default() }
+                    .filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]);
+                tx.open_file(options, move |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
+                    if let Some(path) = s.chosen_path(answer) {
+                        s.set_custom_cover(id, path);
+                    }
+                });
+            })
+            .build(k)
+            .key("custom-cover-pick"),
+    );
+    if r.custom_cover {
+        cover_actions = cover_actions.child(
+            rune_kit::Button::new("Reset cover")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| s.reset_custom_cover(id))
+                .build(k)
+                .key("custom-cover-reset"),
+        );
+    }
+
+    let effects: Vec<El> = CoverEffect::ALL
+        .into_iter()
+        .map(|effect| {
+            chip(k, format!("effect-{effect:?}"), effect.label().to_string(), r.cover_effect == effect)
+                .on_press(move |s: &mut State| s.set_cover_effect(id, effect))
+        })
+        .collect();
+
+    let hide_home = r.hide_from_home;
+    let hide_library = r.hide_from_library;
+    let visibility = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(words("Hide from Home", 13.0, 540.0, k.c.text_base))
+                        .child(quiet(k, "Won't appear on the Home screen while keeping history.")),
+                )
+                .child(
+                    Switch::new(hide_home)
+                        .standard()
+                        .label("Hide from Home")
+                        .hide_label()
+                        .on_toggle(move |s: &mut State| s.set_hide_from_home(id, !hide_home))
+                        .build(k)
+                        .key("custom-hide-home"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(words("Hide from Library", 13.0, 540.0, k.c.text_base))
+                        .child(quiet(k, "Hidden from normal shelves; reachable via the Hidden filter.")),
+                )
+                .child(
+                    Switch::new(hide_library)
+                        .standard()
+                        .label("Hide from Library")
+                        .hide_label()
+                        .on_toggle(move |s: &mut State| s.set_hide_from_library(id, !hide_library))
+                        .build(k)
+                        .key("custom-hide-library"),
+                ),
+        );
+
+    let controls = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(14.0)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(words("Display name", 13.0, 560.0, k.c.text_base))
+                .child(name_input),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(words("Cover image", 13.0, 560.0, k.c.text_base))
+                .child(cover_actions),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(words("Cover effect", 13.0, 560.0, k.c.text_base))
+                .child(quiet(k, "Shown on Home, Library, and History for this series."))
+                .child(row().w_full().flex_wrap().gaps(6.0, 6.0).children(effects)),
+        )
+        .child(visibility);
+
+    let mut footer = row().w_full().gap(8.0).items_center();
+    if r.is_customized() || !typed.is_empty() {
+        footer = footer.child(
+            rune_kit::Button::new("Reset all")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| s.reset_customization(id))
+                .build(k)
+                .key("customize-reset"),
+        );
+    }
+    footer = footer.child(el().grow(1.0)).child(
+        primary("Done")
+            .on_press(State::close_customize)
+            .build(k)
+            .key("customize-done"),
+    );
+
+    Dialog::new("customize-series", "Customize appearance")
+        .open(true)
+        .width(560.0)
+        .on_close(State::close_customize)
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .gap(18.0)
+                .child(row().w_full().gap(20.0).items_start().child(preview).child(controls))
+                .child(footer),
+        )
+        .build(k, layer);
 }

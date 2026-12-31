@@ -26,6 +26,7 @@ mod images;
 mod import;
 mod library;
 mod marks;
+mod media_controls;
 mod migrate;
 mod miruro;
 mod model;
@@ -41,6 +42,7 @@ mod suggest;
 #[cfg(test)]
 mod testing;
 mod ui;
+mod updater;
 mod video;
 
 use rune::AppSpec;
@@ -72,6 +74,11 @@ fn main() {
         debug::start_server(handle.clone(), port.and_then(|port| port.parse().ok()).unwrap_or(8765));
     }
     #[cfg(windows)]
-    let app = app.on_ready(|_| icon::set());
+    let ready_handle = handle.clone();
+    #[cfg(windows)]
+    let app = app.on_ready(move |_| {
+        icon::set();
+        media_controls::init(ready_handle.clone());
+    });
     app.init(move || State::open(handle.clone())).on_quit(|s: &mut State, _| s.close()).run();
 }

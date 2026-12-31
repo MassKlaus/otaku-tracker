@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rune::{Drag, El, FileDialogOptions, FileDialogResult, GrowthSpec, Tx, col, el, row};
-use rune_kit::{Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Switch, TextInput};
+use rune_kit::{Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Select, Switch, TextInput};
 
 use super::{EDGE, button, chip, empty, facts, header, icon_button, icons, primary, quiet, scroll, section, words};
 use crate::app::{Screen, State};
@@ -236,7 +236,7 @@ pub fn genre_picker(s: &State, k: &Kit, tagging: &Tagging, layer: &mut Vec<El>) 
             "Series with these genres are read to this playlist.",
         ),
         Of::Series(id) => (
-            format!("Genres of {}", s.record(id).map_or("", |r| r.manga.title.as_str())),
+            format!("Genres of {}", s.record(id).map_or("", |r| r.display_title())),
             "Yours are added to the ones its site has.",
         ),
     };
@@ -279,7 +279,7 @@ fn settings(s: &State, k: &Kit, list: &Playlist) -> El {
     });
     let own = s.series_of(id).into_iter().map(|r| {
         let series = r.manga.id;
-        removable(k, format!("series-off-{series}"), r.manga.title.clone())
+        removable(k, format!("series-off-{series}"), r.display_title().to_string())
             .on_press(move |s: &mut State| s.choose_music(series, None))
     });
     let genres = list.genres.iter().map(|genre| {
@@ -384,6 +384,7 @@ fn songs(s: &State, k: &Kit, list: &Playlist) -> El {
     let here = s.music.playing && s.music.now.as_ref().is_some_and(|now| now.playlist == id);
     let top = row()
         .w_full()
+        .pl(4.0)
         .pr(EDGE)
         .pb(10.0)
         .gap(8.0)
@@ -416,7 +417,7 @@ fn songs(s: &State, k: &Kit, list: &Playlist) -> El {
     } else {
         let all = Rc::new(list.songs.clone());
         let (keys, kit) = (Rc::clone(&all), k.clone());
-        let rows = col().key(format!("songs-{id}")).w_full().pr(20.0).pb(24.0).growth(GrowthSpec::default());
+        let rows = col().key(format!("songs-{id}")).w_full().pl(4.0).pr(20.0).pt(4.0).pb(24.0).growth(GrowthSpec::default());
         scroll(
             k,
             "songs",
@@ -628,17 +629,17 @@ fn pick_row(s: &State, k: &Kit, list: u64, series: i64) -> El {
         .items_center()
         .hover(k.c.hover)
         .role("checkbox")
-        .label(r.manga.title.clone())
+        .label(r.display_title().to_string())
         .checked(on)
         .focusable(true)
         .on_press(move |s: &mut State| s.choose_music(series, if on { None } else { Some(list) }))
-        .child(super::cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, 32.0, 46.0))
+        .child(super::record_cover(s, r, false, 32.0, 46.0))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(1.0)
-                .child(words(r.manga.title.clone(), 13.5, 540.0, k.c.text_base).truncate())
+                .child(words(r.display_title().to_string(), 13.5, 540.0, k.c.text_base).truncate())
                 .child(quiet(k, about).truncate()),
         );
     if on {
@@ -692,7 +693,7 @@ pub fn follow(s: &State, k: &Kit) -> El {
 }
 
 /// The panel in the reader: the song, and what this series is read to.
-pub fn panel(s: &State, k: &Kit, series: i64) -> El {
+pub fn panel(s: &State, k: &Kit, series: i64, layer: &mut Vec<El>) -> El {
     let whole = col()
         .key("music-panel")
         .pin(None, Some(66.0), Some(14.0), None)
@@ -716,10 +717,22 @@ pub fn panel(s: &State, k: &Kit, series: i64) -> El {
         );
     }
     let picked = s.record(series).and_then(|r| r.music);
-    let chips = choices.into_iter().map(|(label, choice)| {
-        chip(k, format!("music-{}", choice.map_or("auto".to_string(), |id| id.to_string())), label, choice == picked)
-            .on_press(move |s: &mut State| s.choose_music(series, choice))
-    });
+    let labels: Vec<&str> = choices.iter().map(|(label, _)| label.as_str()).collect();
+    let current = choices.iter().find(|(_, choice)| *choice == picked).unwrap_or(&choices[0]);
+    let of = choices.clone();
+    let selector = Select::new("reader-playlist", &labels)
+        .label("Playlist")
+        .width(348.0)
+        .current(Some(&current.0))
+        .open(s.menu == Some("reader-playlist"))
+        .on_toggle(|s: &mut State| s.toggle_menu("reader-playlist"))
+        .on_close(|s: &mut State| s.menu = None)
+        .on_choose(move |s: &mut State, label: &str, _: &mut Tx| {
+            if let Some((_, choice)) = of.iter().find(|(l, _)| l == label) {
+                s.choose_music(series, *choice);
+            }
+        })
+        .build(k, layer);
     whole
         .child(playing(s, k))
         .child(row().w_full().child(progress(s, k)))
@@ -730,7 +743,7 @@ pub fn panel(s: &State, k: &Kit, series: i64) -> El {
         .child(quiet(k, s.follow().about()).wrap())
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(quiet(k, "This series is read to"))
-        .child(row().w_full().flex_wrap().gaps(6.0, 6.0).children(chips.collect::<Vec<_>>()))
+        .child(selector)
         .child(new_list(k, series))
 }
 

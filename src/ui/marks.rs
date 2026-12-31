@@ -4,7 +4,7 @@ use rune::{Color, Cx, El, SurfaceFit, Tx, col, el, row};
 use rune_kit::{ButtonVariant, Dialog, Kit, TextInput};
 
 use super::history::parts;
-use super::{COVER_SHAPE, cover, empty, grid, header, icon_button, icons, primary, room, words};
+use super::{COVER_SHAPE, empty, grid, header, icon_button, icons, primary, room, words};
 use crate::app::{Screen, State};
 use crate::library::count;
 use crate::marks::{Mark, Noting};
@@ -37,7 +37,7 @@ fn card(s: &State, k: &Kit, width: f32, r: &Record, mark: &Mark) -> El {
     let height = (width * COVER_SHAPE).round();
     let picture = match s.images.mark(id) {
         Some(pixels) => el().size(width, height).radius(8.0).pixels_fit(&pixels, SurfaceFit::Fill),
-        None => cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, width, height),
+        None => super::record_cover(s, r, false, width, height),
     };
     let edit = icon_button(&icons::PENCIL, "Note, or remove")
         .on_press(move |s: &mut State| s.open_note(series, id))
@@ -46,7 +46,7 @@ fn card(s: &State, k: &Kit, width: f32, r: &Record, mark: &Mark) -> El {
     let mut names = col()
         .w_full()
         .gap(2.0)
-        .child(words(r.manga.title.clone(), 13.0, 560.0, k.c.text_base).max_lines(2).w_full())
+        .child(words(r.display_title().to_string(), 13.0, 560.0, k.c.text_base).max_lines(2).w_full())
         .child(
             words(format!("Page {} · {}", mark.page + 1, mark.label), 12.0, 400.0, k.c.text_muted).truncate().w_full(),
         );
@@ -56,7 +56,7 @@ fn card(s: &State, k: &Kit, width: f32, r: &Record, mark: &Mark) -> El {
     col()
         .key(format!("mark-{id}"))
         .role("button")
-        .label(format!("Open {}, {}", r.manga.title, mark.label))
+        .label(format!("Open {}, {}", r.display_title(), mark.label))
         .focusable(true)
         .w(width)
         .gap(8.0)

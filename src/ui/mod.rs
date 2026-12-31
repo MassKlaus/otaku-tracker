@@ -29,6 +29,7 @@ use crate::bridge::Trouble;
 use crate::cache::now_ms;
 use crate::model::Manga;
 use crate::settings::Side;
+use crate::store::{CoverEffect, Record};
 
 pub const GAP: f32 = 18.0;
 /// The space between the edge of a screen and what is on it.
@@ -227,14 +228,63 @@ pub fn grid(
 
 /// A cover, or its title's first letter on a colour of its own while there is none.
 pub fn cover(s: &State, source: &str, url: &str, title: &str, width: f32, height: f32) -> El {
+    cover_styled(s, None, source, url, title, CoverEffect::Normal, width, height)
+}
+
+/// A series' cover respecting its custom image, display name, and visual effect.
+pub fn record_cover(s: &State, r: &Record, large: bool, width: f32, height: f32) -> El {
+    let url = if large && !r.manga.large_cover.is_empty() {
+        let large_url = &r.manga.large_cover;
+        if s.images.cover_with_effect(&r.manga.source, large_url, r.cover_effect).is_some() {
+            large_url
+        } else {
+            &r.manga.cover
+        }
+    } else {
+        &r.manga.cover
+    };
+    cover_styled(
+        s,
+        r.custom_cover.then_some(r.manga.id),
+        &r.manga.source,
+        url,
+        r.display_title(),
+        r.cover_effect,
+        width,
+        height,
+    )
+}
+
+pub fn cover_styled(
+    s: &State,
+    custom_id: Option<i64>,
+    source: &str,
+    url: &str,
+    title: &str,
+    effect: CoverEffect,
+    width: f32,
+    height: f32,
+) -> El {
     let frame = el().size(width, height).radius(8.0);
-    match s.images.cover(source, url) {
+    let pixels = if effect == CoverEffect::Hidden {
+        None
+    } else if let Some(id) = custom_id {
+        s.images.custom_cover(id, effect)
+    } else {
+        s.images.cover_with_effect(source, url, effect)
+    };
+    match pixels {
         Some(pixels) => frame.pixels_fit(&pixels, SurfaceFit::Fill),
         None => {
             let hue = title.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b))) % 360;
             let letter = title.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
+            let (top, bot) = if effect == CoverEffect::Hidden {
+                (oklch(0.28, 0.03, hue as f32), oklch(0.20, 0.02, hue as f32))
+            } else {
+                (oklch(0.46, 0.07, hue as f32), oklch(0.3, 0.05, hue as f32))
+            };
             frame
-                .gradient(oklch(0.46, 0.07, hue as f32), oklch(0.3, 0.05, hue as f32))
+                .gradient(top, bot)
                 .center()
                 .child(words(letter.to_uppercase().to_string(), width * 0.3, 700.0, Color::WHITE.alpha(0.75)))
         }
@@ -249,17 +299,80 @@ pub struct Card<'a> {
     pub cover: &'a str,
     pub title: &'a str,
     pub about: String,
+    /// Shown on the opposite (right) side of `about`, such as a chapter count.
+    pub about_right: String,
+    /// If set, loads the series' local custom cover instead of the site's cover.
+    pub custom_cover: Option<i64>,
+    /// Visual effect applied to this cover.
+    pub effect: CoverEffect,
+    /// How many chapters or episodes came out and are still to be read or watched. It is said in
+    /// the corner in place of the badge.
+    pub fresh: usize,
     /// Said on the cover's corner.
     pub badge: Option<String>,
     /// A share, 0 to 1, drawn along the cover's foot.
     pub progress: Option<f32>,
 }
 
+/// The mark of something that came out and wasn't read or watched yet.
+pub fn new_mark(k: &Kit, say: String) -> El {
+    el().px(7.0).py(3.0).radius(7.0).fill(k.c.success.icon).child(words(say, 11.0, 700.0, Color::BLACK))
+}
+
+/// The same over the top left corner of a cover.
+pub fn fresh_corner(k: &Kit, n: usize) -> El {
+    el().pin(Some(8.0), Some(8.0), None, None).child(new_mark(k, format!("{n} new")))
+}
+
+/// When something was updated, for covers that are in that order.
+pub fn updated(at: u64) -> String {
+    if at > 0 { ago(at) } else { String::new() }
+}
+
+/// A menu with the orders covers can be in.
+pub fn order_menu<T: Copy + PartialEq + 'static>(
+    s: &State,
+    k: &Kit,
+    key: &'static str,
+    orders: Vec<(T, &'static str)>,
+    now: T,
+    pick: fn(&mut State, T),
+    layer: &mut Vec<El>,
+) -> El {
+    let labels: Vec<&str> = orders.iter().map(|(_, label)| *label).collect();
+    let current = orders.iter().find(|(order, _)| *order == now).map(|(_, label)| *label);
+    rune_kit::Select::new(key, &labels)
+        .label("Order")
+        .width(150.0)
+        .current(current)
+        .open(s.menu == Some(key))
+        .on_toggle(move |s: &mut State| s.toggle_menu(key))
+        .on_close(|s: &mut State| s.menu = None)
+        .on_choose(move |s: &mut State, label: &str, _: &mut rune::Tx| {
+            s.menu = None;
+            if let Some((order, _)) = orders.iter().find(|(_, l)| *l == label) {
+                pick(s, *order);
+                s.save_settings();
+            }
+        })
+        .build(k, layer)
+}
+
 pub fn card(s: &State, k: &Kit, width: f32, card: Card) -> El {
     let height = (width * COVER_SHAPE).round();
-    let mut picture =
-        el().size(width, height).child(cover(s, card.source, card.cover, card.title, width, height));
-    if let Some(badge) = card.badge {
+    let mut picture = el().size(width, height).child(cover_styled(
+        s,
+        card.custom_cover,
+        card.source,
+        card.cover,
+        card.title,
+        card.effect,
+        width,
+        height,
+    ));
+    if card.fresh > 0 {
+        picture = picture.child(fresh_corner(k, card.fresh));
+    } else if let Some(badge) = card.badge {
         picture = picture.child(
             el().pin(Some(8.0), Some(8.0), None, None)
                 .px(7.0)
@@ -274,6 +387,17 @@ pub fn card(s: &State, k: &Kit, width: f32, card: Card) -> El {
             el().pin(Some(8.0), None, Some(8.0), Some(8.0)).child(bar(k, width - 16.0, share, 4.0)),
         );
     }
+    let subtitle = if card.about_right.is_empty() {
+        words(card.about, 12.0, 400.0, k.c.text_muted).truncate().w_full()
+    } else {
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(6.0)
+            .child(words(card.about, 12.0, 400.0, k.c.text_muted).truncate().grow(1.0).min_w(0.0))
+            .child(words(card.about_right, 12.0, 520.0, k.c.text_muted))
+    };
     col()
         .key(card.key)
         .role("button")
@@ -290,13 +414,26 @@ pub fn card(s: &State, k: &Kit, width: f32, card: Card) -> El {
                 .w_full()
                 .gap(2.0)
                 .child(words(card.title.to_string(), 13.0, 560.0, k.c.text_base).max_lines(2).w_full())
-                .child(words(card.about, 12.0, 400.0, k.c.text_muted).truncate().w_full()),
+                .child(subtitle),
         )
 }
 
 /// A cover for a series found on some source.
 pub fn found(s: &State, k: &Kit, width: f32, prefix: &str, manga: &Manga, about: String) -> El {
-    let kept = s.record(manga.id).is_some_and(|r| r.in_library);
+    let record = s.record(manga.id);
+    let kept = record.is_some_and(|r| r.in_library);
+    let fresh = record.map_or(0, Record::news);
+    let title = record.map_or(manga.title.as_str(), Record::display_title);
+    let custom_cover = record.filter(|r| r.custom_cover).map(|_| manga.id);
+    let effect = record.map_or(CoverEffect::Normal, |r| r.cover_effect);
+    let chapters = if !manga.chapters.is_empty() {
+        manga.chapters.len()
+    } else if let Some(n) = record.map(|r| r.chapters().len()).filter(|n| *n > 0) {
+        n
+    } else {
+        s.search.as_ref().and_then(|search| search.chapter_counts.get(&manga.id).copied()).unwrap_or(0)
+    };
+    let about_right = if chapters > 0 { format!("{chapters} ch") } else { String::new() };
     let (open, keep) = (manga.clone(), manga.clone());
     let add = (!kept).then(|| {
         icon_button(&icons::HEART, "Add to your library")
@@ -312,8 +449,12 @@ pub fn found(s: &State, k: &Kit, width: f32, prefix: &str, manga: &Manga, about:
             key: format!("{prefix}-{}", manga.id),
             source: &manga.source,
             cover: &manga.cover,
-            title: &manga.title,
+            title,
             about,
+            about_right,
+            custom_cover,
+            effect,
+            fresh,
             badge: kept.then(|| "In library".to_string()),
             progress: None,
         },

@@ -29,17 +29,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = &ui::kit(dark || matches!(s.screen, Screen::Reader | Screen::Watch));
     let mut layer: Vec<El> = ui::music::floating(s, k).into_iter().collect();
     let body = if s.screen == Screen::Reader {
-        ui::reader::view(s, cx, k)
+        ui::reader::view(s, cx, k, &mut layer)
     } else if s.screen == Screen::Watch {
         ui::watch::view(s, cx, k)
     } else {
         let screen = match &s.screen {
-            Screen::Home => ui::home::view(s, cx, k),
+            Screen::Home => ui::home::view(s, cx, k, &mut layer),
             Screen::Library => ui::library::view(s, cx, k, &mut layer),
             Screen::Browse => ui::browse::view(s, cx, k),
             Screen::Sources => ui::browse::sources(s, k, &mut layer),
             Screen::Source(name) => ui::browse::source(s, cx, k, name, &mut layer),
-            Screen::Anime => ui::anime::view(s, cx, k),
+            Screen::Anime => ui::anime::view(s, cx, k, &mut layer),
             Screen::Title(id) => ui::anime::title(s, cx, k, *id, &mut layer),
             Screen::History => ui::history::view(s, k),
             Screen::Marks => ui::marks::view(s, cx, k),
@@ -58,6 +58,44 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(navigation(s, k))
             .child(col().key("main").grow(1.0).min_w(0.0).h_full().child(screen))
     };
+    if let Some(ready) = &s.update_ready {
+        let bottom = if s.note.is_some() { 76.0 } else { 26.0 };
+        layer.push(
+            row()
+                .key("update-ready-place")
+                .pin(Some(0.0), None, Some(0.0), Some(bottom))
+                .justify_center()
+                .child(
+                    row()
+                        .key("update-ready-banner")
+                        .role("status")
+                        .px(14.0)
+                        .py(9.0)
+                        .gap(12.0)
+                        .items_center()
+                        .radius(12.0)
+                        .fill(k.c.surface_base)
+                        .border(1.0, k.c.border_strong)
+                        .shadow(8.0, 28.0, rune::Color::BLACK.alpha(0.35))
+                        .hit()
+                        .child(words(ready.summary(), 13.0, 560.0, k.c.text_base))
+                        .child(
+                            rune_kit::Button::new("Restart now")
+                                .variant(ButtonVariant::Contrast)
+                                .on_press(State::restart_for_update)
+                                .build(k)
+                                .key("update-restart-now"),
+                        )
+                        .child(
+                            rune_kit::Button::new("Later")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut State| s.update_ready = None)
+                                .build(k)
+                                .key("update-restart-later"),
+                        ),
+                ),
+        );
+    }
     if let Some(note) = &s.note {
         layer.push(
             row().key("note-place").pin(Some(0.0), None, Some(0.0), Some(26.0)).justify_center().inert().child(
@@ -77,6 +115,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(naming) = &s.naming {
         ui::library::naming(k, naming, &mut layer);
+    }
+    if let Some(customizing) = &s.customizing {
+        ui::series::customizing(s, k, customizing, &mut layer);
     }
     if let Some(noting) = &s.noting {
         ui::marks::noting(k, noting, &mut layer);
@@ -133,13 +174,15 @@ fn tab_of(s: &State) -> Screen {
 
 fn navigation(s: &State, k: &Kit) -> El {
     let active = tab_of(s);
-    let new: usize = s.with_new().iter().map(|r| r.fresh.len()).sum();
+    let new: usize = s.with_new().iter().map(|r| r.news()).sum();
+    let episodes_new: u32 = s.anime.list.iter().map(|w| w.fresh).sum();
     let [fetching, waiting, failed, _] = episodes::tally(&s.anime.jobs);
     let coming = s.queue.active + s.queue.queued + fetching + waiting;
     let tabs = TABS.iter().enumerate().map(|(n, (key, label, icon, screen))| {
         let on = active == *screen;
         let count = match screen {
             Screen::Library if new > 0 => new.to_string(),
+            Screen::Anime if episodes_new > 0 => episodes_new.to_string(),
             Screen::Downloads if coming > 0 => coming.to_string(),
             Screen::Downloads if s.queue.failed + failed > 0 => "!".to_string(),
             _ => String::new(),

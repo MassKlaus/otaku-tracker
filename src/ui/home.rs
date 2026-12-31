@@ -6,12 +6,12 @@ use rune::{Cx, El, GrowthSpec, col, el, row};
 use rune_kit::Kit;
 
 use super::{
-    COVER_SHAPE, Card, EDGE, GAP, ago, bar, button, card, columns, corner, cover, empty, facts, field, header,
-    icon_button, icons, primary, quiet, room, scroll, section, sides, words,
+    COVER_SHAPE, Card, EDGE, GAP, ago, bar, button, card, columns, corner, empty, facts, field, fresh_corner, header,
+    icon_button, icons, order_menu, primary, quiet, record_cover, room, scroll, section, sides, updated, words,
 };
 use crate::app::{Screen, State};
 use crate::library::count;
-use crate::settings::Side;
+use crate::settings::{LibrarySort, Order, Side};
 use crate::store::Record;
 
 /// A line of the home screen.
@@ -21,10 +21,10 @@ enum Line {
     Covers(Vec<i64>),
 }
 
-pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
+pub fn view(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
     match s.settings.home {
-        Side::Manga => manga(s, cx, k),
-        Side::Anime => super::anime::home(s, cx, k),
+        Side::Manga => manga(s, cx, k, layer),
+        Side::Anime => super::anime::home(s, cx, k, layer),
     }
 }
 
@@ -35,16 +35,28 @@ const CHECK: f32 = 200.0;
 
 /// The top of the home screen, with the choice between its two sides. `about` is never empty: its
 /// line is what keeps the rest at the same height.
-pub fn top(s: &State, k: &Kit, about: String, find: El, check: El) -> El {
+pub fn top(s: &State, k: &Kit, about: String, find: El, check: El, layer: &mut Vec<El>) -> El {
+    let side = s.settings.home;
+    let orders = Order::ALL.iter().map(|order| (*order, order.label(side))).collect();
+    let now = s.settings.home_order;
+    let order = order_menu(s, k, "home-order", orders, now, |s, order| s.settings.home_order = order, layer);
     let tools = row().gap(12.0).items_center().child(find.w(FIND)).child(check.w(CHECK));
     col()
         .w_full()
         .child(header(s, k, "Home", about, tools))
-        .child(sides(k, "home", s.settings.home, State::show_home))
+        .child(
+            row()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .child(sides(k, "home", side, State::show_home))
+                .child(el().pr(EDGE).child(order)),
+        )
 }
 
-fn manga(s: &State, cx: &Cx<State>, k: &Kit) -> El {
-    let history = s.history();
+fn manga(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
+    let history: Vec<&Record> = s.history().into_iter().filter(|r| !r.hide_from_home).collect();
+    let by_update = s.settings.home_order == Order::Updated;
     let page = col().w_full().h_full();
     let find = field(
         k,
@@ -58,25 +70,33 @@ fn manga(s: &State, cx: &Cx<State>, k: &Kit) -> El {
     let about = if history.is_empty() {
         "Nothing read yet".to_string()
     } else {
-        format!("{}, last read first", count(history.len(), "series"))
+        let first = if by_update { "latest update" } else { "last read" };
+        format!("{}, {first} first", count(history.len(), "series"))
     };
-    let page = page.child(top(s, k, about, find, check_button(s, k, true)));
+    let page = page.child(top(s, k, about, find, check_button(s, k, true), layer));
     if history.is_empty() {
         return page.child(scroll(k, "home", col().w_full().px(EDGE).pb(36.0).child(welcome(k))));
     }
 
     let words = s.history_query.text.trim().to_lowercase();
-    let ids: Vec<i64> = history
-        .iter()
-        .filter(|r| r.manga.title.to_lowercase().contains(&words))
-        .map(|r| r.manga.id)
+    let mut found: Vec<&Record> = history
+        .into_iter()
+        .filter(|r| {
+            words.is_empty()
+                || r.display_title().to_lowercase().contains(&words)
+                || r.manga.title.to_lowercase().contains(&words)
+        })
         .collect();
+    // The last one read stands out in any order, except among what was filtered.
+    let large = usize::from(words.is_empty() && !found.is_empty());
+    if by_update {
+        found[large..].sort_by_cached_key(|r| std::cmp::Reverse(r.latest()));
+    }
+    let ids: Vec<i64> = found.iter().map(|r| r.manga.id).collect();
     if ids.is_empty() {
         return page.child(empty(k, &icons::SEARCH, "Nothing here", "Nothing you read matches that.", None));
     }
     let (across, size) = columns(room(cx));
-    // The last one read stands out, except among what was filtered.
-    let large = usize::from(words.is_empty());
     let mut lines: Vec<Line> = ids[..large].iter().map(|id| Line::Last(*id)).collect();
     lines.extend(ids[large..].chunks(across).map(|ids| Line::Covers(ids.to_vec())));
     let lines = Rc::new(lines);
@@ -197,12 +217,19 @@ fn now_reading(s: &State, k: &Kit, r: &Record) -> El {
                 .build(k)
                 .key("now-add")
         }))
+        .child(
+            icon_button(&icons::CLOSE, "Remove from history")
+                .on_press(move |s: &mut State| s.forget_place(id))
+                .build(k)
+                .key("now-forget"),
+        )
         .child(quiet(k, left));
-    let picture = cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, 124.0, 180.0);
+    let picture = record_cover(s, r, false, 124.0, 180.0);
     let now = Now {
         cover: picture,
+        fresh: r.news(),
         when: format!("Last read {}", ago(place.at)),
-        title: r.manga.title.clone(),
+        title: r.display_title().to_string(),
         about,
         share: place.fraction(),
         actions,
@@ -213,6 +240,7 @@ fn now_reading(s: &State, k: &Kit, r: &Record) -> El {
 /// What the large card at the top of the home screen says.
 pub struct Now {
     pub cover: El,
+    pub fresh: usize,
     pub when: String,
     pub title: String,
     pub about: String,
@@ -234,7 +262,8 @@ pub fn now_card(k: &Kit, now: Now, open_label: &'static str, open: impl Fn(&mut 
                 .label(open_label)
                 .on_press(open)
                 .press_scale(0.98)
-                .child(now.cover),
+                .child(now.cover)
+                .children((now.fresh > 0).then(|| fresh_corner(k, now.fresh))),
         )
         .child(
             col()
@@ -262,6 +291,10 @@ fn place_card(s: &State, k: &Kit, width: f32, r: &Record) -> El {
         .on_press(move |s: &mut State| s.open_series(id))
         .build(k)
         .key(format!("home-info-{id}"));
+    let forget = icon_button(&icons::CLOSE, "Remove from history")
+        .on_press(move |s: &mut State| s.forget_place(id))
+        .build(k)
+        .key(format!("home-forget-{id}"));
     let add = (!r.in_library).then(|| {
         icon_button(&icons::HEART, "Add to your library")
             .on_press(move |s: &mut State| s.toggle_library(id))
@@ -276,25 +309,32 @@ fn place_card(s: &State, k: &Kit, width: f32, r: &Record) -> El {
             key: format!("home-{id}"),
             source: &r.manga.source,
             cover: &r.manga.cover,
-            title: &r.manga.title,
-            about: facts([place.label.as_str(), left.as_str()]),
-            badge: (!r.fresh.is_empty()).then(|| format!("{} new", r.fresh.len())),
+            title: r.display_title(),
+            about: if s.settings.home_order == Order::Updated {
+                facts([left.as_str(), &updated(r.latest())])
+            } else {
+                facts([place.label.as_str(), left.as_str()])
+            },
+            custom_cover: r.custom_cover.then_some(id),
+            effect: r.cover_effect,
+            fresh: r.news(),
+            badge: None,
             progress: Some(place.fraction()),
+            ..Default::default()
         },
     )
     .on_press(move |s: &mut State| s.continue_reading(id))
-    .child(corner(add.into_iter().chain([details]).collect()))
+    .child(corner(add.into_iter().chain([details, forget]).collect()))
 }
 
 /// A series that opens its page.
 pub fn series_card(s: &State, k: &Kit, width: f32, prefix: &str, r: &Record) -> El {
     let id = r.manga.id;
-    let unread = r.unread();
-    let about = match (r.fresh.len(), unread) {
-        (0, 0) => "Up to date".to_string(),
-        (0, n) => format!("{n} unread"),
-        (new, _) => count(new, "new chapter"),
+    let left = match r.unread() {
+        0 => "Up to date".to_string(),
+        n => format!("{n} unread"),
     };
+    let when = if s.settings.sort == LibrarySort::Updated { updated(r.latest()) } else { String::new() };
     card(
         s,
         k,
@@ -303,10 +343,14 @@ pub fn series_card(s: &State, k: &Kit, width: f32, prefix: &str, r: &Record) -> 
             key: format!("{prefix}-{id}"),
             source: &r.manga.source,
             cover: &r.manga.cover,
-            title: &r.manga.title,
-            about,
-            badge: (!r.fresh.is_empty()).then(|| format!("{} new", r.fresh.len())),
+            title: r.display_title(),
+            about: facts([left.as_str(), &when]),
+            custom_cover: r.custom_cover.then_some(id),
+            effect: r.cover_effect,
+            fresh: r.news(),
+            badge: None,
             progress: None,
+            ..Default::default()
         },
     )
     .on_press(move |s: &mut State| s.open_series(id))

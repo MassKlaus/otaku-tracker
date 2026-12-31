@@ -33,8 +33,17 @@ pub fn event(name: &str, fields: Value) {
     if !enabled() {
         return;
     }
-    let mut line = fields;
-    if let Value::Object(map) = &mut line {
+    write_event(name, fields);
+}
+
+/// Appends one event to `cache/debug/log.jsonl` even when `--debug` was not passed, so
+/// runtime issues like anime A/V desync are always captured for inspection.
+pub fn always_event(name: &str, fields: Value) {
+    write_event(name, fields);
+}
+
+fn write_event(name: &str, mut fields: Value) {
+    if let Value::Object(map) = &mut fields {
         map.insert("at".into(), json!(cache::now_ms()));
         map.insert("event".into(), json!(name));
         map.insert(
@@ -42,7 +51,7 @@ pub fn event(name: &str, fields: Value) {
             json!(std::thread::current().name().unwrap_or("unnamed")),
         );
     }
-    let text = line.to_string();
+    let text = fields.to_string();
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = cache::debug_log_path();
     if let Some(parent) = path.parent() {
@@ -238,6 +247,8 @@ fn act(s: &mut State, what: &str, with: &Value) -> Result<(), String> {
         "restore" => s.ask_restore(words()?.into()),
         "yes" => s.confirmed(),
         "check" => s.check_for_new(true, false),
+        "watch" => s.watch_anime_episode(id()?, words()?.to_string()),
+        "leave" => s.close_watch(),
         "check-episodes" => s.check_for_episodes(),
         "import" => s.import_backup(words()?.into()),
         "songs" => {
@@ -292,6 +303,9 @@ fn state(s: &State) -> Value {
             "missed": s.music.player.missed(),
             "songs": s.music.saved.songs,
         },
+        "watching": s.watching.as_ref().map(|w| json!({"episode": w.episode, "at": w.position()})),
+        "places": s.anime.places,
+        "episodes": s.anime.list.iter().map(|w| json!([w.title.title, w.seen, w.fresh])).collect::<Vec<_>>(),
         "loading": s.loading.len(),
         "troubles": s.troubles.iter().map(|(id, e)| (id.to_string(), json!(e.message))).collect::<serde_json::Map<_, _>>(),
         "records": s.records.values().filter(|r| r.is_kept()).map(|r| json!({
@@ -302,7 +316,7 @@ fn state(s: &State) -> Value {
             "chapters": r.manga.chapters.len(),
             "read": r.read.len(),
             "unread": r.unread(),
-            "fresh": r.fresh.len(),
+            "fresh": r.news(),
             "last": r.last,
             "genres": crate::genres::genres_of(r),
             "music": s.music_of(r.manga.id).and_then(|id| s.music.playlist(id)).map(|p| &p.name),

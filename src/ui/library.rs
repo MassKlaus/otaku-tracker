@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use rune::{Cx, El, col, row};
-use rune_kit::{ButtonVariant, Dialog, Kit, Select};
+use rune_kit::{ButtonVariant, Dialog, Kit};
 
-use super::{EDGE, chip, empty, field, grid, header, home, icons, primary, room};
+use super::{EDGE, chip, empty, field, grid, header, home, icons, order_menu, primary, room};
 use crate::app::{Screen, State};
 use crate::categories::Naming;
 use crate::library::count;
@@ -14,11 +14,13 @@ use crate::store::Shelf;
 
 pub fn view(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
     let kept = s.records.values().filter(|r| r.in_library).count();
+    let visible = s.records.values().filter(|r| r.in_library && !r.hide_from_library).count();
+    let hidden = kept.saturating_sub(visible);
     let mut page = col().w_full().h_full().child(header(
         s,
         k,
         "Library",
-        if kept > 0 { count(kept, "series") } else { String::new() },
+        if visible > 0 { count(visible, "series") } else { String::new() },
         row().child(home::check_button(s, k, false)),
     ));
     if kept == 0 {
@@ -35,39 +37,49 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
         ));
     }
-    let labels: Vec<&str> = LibrarySort::ALL.iter().map(|sort| sort.label()).collect();
-    let sort = Select::new("library-sort", &labels)
-        .label("Order")
-        .current(Some(s.settings.sort.label()))
-        .open(s.menu == Some("library-sort"))
-        .on_toggle(|s: &mut State| s.toggle_menu("library-sort"))
-        .on_close(|s: &mut State| s.menu = None)
-        .on_choose(|s: &mut State, label: &str, _: &mut rune::Tx| {
-            s.menu = None;
-            if let Some(sort) = LibrarySort::ALL.iter().find(|sort| sort.label() == label) {
-                s.settings.sort = *sort;
-                s.save_settings();
-            }
-        })
-        .build(k, layer);
-    let all = chip(k, "shelf-all".into(), format!("All {kept}"), s.shelf.is_none())
-        .on_press(|s: &mut State| s.shelf = None);
+    let orders = LibrarySort::ALL.iter().map(|sort| (*sort, sort.label())).collect();
+    let sort =
+        order_menu(s, k, "library-sort", orders, s.settings.sort, |s, sort| s.settings.sort = sort, layer);
+    let all = chip(k, "shelf-all".into(), format!("All {visible}"), !s.show_hidden && s.shelf.is_none())
+        .on_press(|s: &mut State| {
+            s.show_hidden = false;
+            s.shelf = None;
+        });
     let shelves = s.shelves().into_iter().map(|shelf| {
-        let n = s.records.values().filter(|r| r.in_library && r.shelf == shelf).count();
-        chip(k, format!("shelf-{shelf:?}"), format!("{} {n}", s.shelf_label(shelf)), s.shelf == Some(shelf))
-            .on_press(move |s: &mut State| s.shelf = Some(shelf))
+        let n = s.records.values().filter(|r| r.in_library && !r.hide_from_library && r.shelf == shelf).count();
+        chip(
+            k,
+            format!("shelf-{shelf:?}"),
+            format!("{} {n}", s.shelf_label(shelf)),
+            !s.show_hidden && s.shelf == Some(shelf),
+        )
+        .on_press(move |s: &mut State| {
+            s.show_hidden = false;
+            s.shelf = Some(shelf);
+        })
     });
     let mut shelves: Vec<El> = shelves.collect();
-    if let Some(Shelf::Own(id)) = s.shelf {
+    if hidden > 0 {
         shelves.push(
-            rune_kit::Button::new("Rename or delete")
-                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                    s.name_category(Some(id), None);
-                    tx.focus("category-name", true);
-                })
-                .build(k)
-                .key("category-edit"),
+            chip(k, "shelf-hidden".into(), format!("Hidden {hidden}"), s.show_hidden)
+                .on_press(|s: &mut State| {
+                    s.show_hidden = true;
+                    s.shelf = None;
+                }),
         );
+    }
+    if !s.show_hidden {
+        if let Some(Shelf::Own(id)) = s.shelf {
+            shelves.push(
+                rune_kit::Button::new("Rename or delete")
+                    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.name_category(Some(id), None);
+                        tx.focus("category-name", true);
+                    })
+                    .build(k)
+                    .key("category-edit"),
+            );
+        }
     }
     shelves.push(
         super::button("New category", &icons::PLUS)

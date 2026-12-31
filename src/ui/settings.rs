@@ -53,12 +53,67 @@ pub fn view(s: &State, k: &Kit) -> El {
                     |s| &mut s.anime_mode,
                 ),
                 anime_quality(s, k),
+                choice(
+                    k,
+                    "Decode resolution",
+                    "Maximum decoded video resolution in the built-in player.",
+                    &["720p", "1080p"],
+                    [720, 1080],
+                    set.anime_max_height,
+                    |s| &mut s.anime_max_height,
+                ),
+                switch(
+                    k,
+                    "Subtitles on by default",
+                    "Start episodes with English subtitles enabled when available.",
+                    set.anime_subtitles,
+                    |s| &mut s.anime_subtitles,
+                ),
+                choice(
+                    k,
+                    "Subtitle size",
+                    "Default font size for WebVTT subtitles.",
+                    &["Small", "Normal", "Large", "XL"],
+                    [14.0, 18.0, 22.0, 26.0],
+                    set.anime_sub_size,
+                    |s| &mut s.anime_sub_size,
+                ),
+                switch(
+                    k,
+                    "Night mode audio",
+                    "Balance quiet dialogue and loud action scenes automatically.",
+                    set.anime_night_mode,
+                    |s| &mut s.anime_night_mode,
+                ),
                 switch(
                     k,
                     "Auto-skip intros and outros",
                     "Jump past opening and ending themes automatically when skip times are known.",
                     set.anime_auto_skip,
                     |s| &mut s.anime_auto_skip,
+                ),
+                switch(
+                    k,
+                    "Auto-play next episode",
+                    "Continue straight into the next episode when the current one finishes.",
+                    set.anime_auto_next,
+                    |s| &mut s.anime_auto_next,
+                ),
+                choice(
+                    k,
+                    "Arrow key seek step",
+                    "How far Left and Right arrow keys jump during playback.",
+                    &["5 s", "10 s", "15 s", "30 s"],
+                    [5, 10, 15, 30],
+                    set.anime_seek_secs,
+                    |s| &mut s.anime_seek_secs,
+                ),
+                switch(
+                    k,
+                    "Windows media controls",
+                    "Control anime playback with F8, hardware media keys, and the Windows media overlay.",
+                    set.anime_media_controls,
+                    |s| &mut s.anime_media_controls,
                 ),
             ],
         ))
@@ -112,6 +167,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         .child(backups(s, k))
         .child(phone(s, k))
         .child(sources(s, k))
+        .child(updates(s, k))
         .child(quiet(k, format!("Otaku Tracker {}", env!("CARGO_PKG_VERSION"))));
     col().w_full().h_full().child(header(s, k, "Settings", "", row())).child(scroll(k, "settings", page))
 }
@@ -380,7 +436,7 @@ fn phone(s: &State, k: &Kit) -> El {
     let choose = rune_kit::Button::new("Choose backup")
         .disabled(s.bringing.is_some())
         .on_press_tx(|_: &mut State, tx: &mut Tx| {
-            let options = FileDialogOptions { title: "Choose a backup of Futon or Kotatsu".into(), ..Default::default() }
+            let options = FileDialogOptions { title: "Choose a backup from your phone".into(), ..Default::default() }
                 .filter("Backups", &["zip", "bk"]);
             tx.open_file(options, |s: &mut State, answer: FileDialogResult, _: &mut Tx| {
                 if let Some(path) = s.chosen_path(answer) {
@@ -390,7 +446,7 @@ fn phone(s: &State, k: &Kit) -> El {
         })
         .build(k)
         .key("import-backup");
-    let about = "Takes over what you read in Futon or Kotatsu. The later place counts, and nothing you read here \
+    let about = "Takes over what you read in Otaku Reader, Futon or Kotatsu. The later place counts, and nothing you read here \
                  is lost. Make the backup in the phone app's settings.";
     group(k, "Phone", vec![line(k, "Catch up with your phone", about, choose)])
 }
@@ -408,4 +464,44 @@ fn anime_quality(s: &State, k: &Kit) -> El {
         })
         .build(k);
     line(k, "Stream quality", "Preferred resolution when watching or downloading anime.", control.key("set-anime-quality"))
+}
+
+fn updates(s: &State, k: &Kit) -> El {
+    let status = s
+        .update_status
+        .as_deref()
+        .unwrap_or("Checks GitHub Releases and downloads only components whose hash changed.");
+    let check_btn = button(if s.update_checking { "Checking…" } else { "Check now" }, &icons::RELOAD)
+        .disabled(s.update_checking)
+        .on_press(|s: &mut State| s.check_for_app_update(true))
+        .build(k)
+        .key("check-app-update");
+    let action = if s.update_ready.is_some() {
+        row()
+            .gap(8.0)
+            .items_center()
+            .child(
+                primary("Restart now")
+                    .on_press(State::restart_for_update)
+                    .build(k)
+                    .key("settings-update-restart"),
+            )
+            .child(check_btn)
+    } else {
+        check_btn
+    };
+    group(
+        k,
+        "Updates",
+        vec![
+            switch(
+                k,
+                "Automatic updates",
+                "Check GitHub on bootup and download changed components automatically.",
+                s.settings.auto_update,
+                |s| &mut s.auto_update,
+            ),
+            line(k, "App updates", status, action),
+        ],
+    )
 }

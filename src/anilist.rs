@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bridge::Trouble;
+use crate::stats::day_number;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Medium {
@@ -50,6 +51,9 @@ pub struct Title {
     pub genres: Vec<String>,
     #[serde(default)]
     pub country: String,
+    /// When its last episode or chapter came out, in seconds, or 0.
+    #[serde(default)]
+    pub ended: u64,
     /// Only for adults.
     #[serde(default)]
     pub adult: bool,
@@ -78,6 +82,19 @@ impl Title {
             None if self.status == "FINISHED" && self.count > 0 => Some(self.count),
             None => None,
         }
+    }
+
+    /// When the last episode came out, in milliseconds, or `None` when that isn't known. AniList only
+    /// dates the next one, which most often comes a week after the last.
+    pub fn last_aired(&self, now: u64) -> Option<u64> {
+        const WEEK: u64 = 7 * 86_400_000;
+        let at = match self.next {
+            Some((_, at)) if at * 1000 <= now => at * 1000,
+            Some((episode, at)) if episode > 1 => at * 1000 - WEEK,
+            Some(_) => return None,
+            None => self.ended * 1000,
+        };
+        (at > 0 && at <= now).then_some(at)
     }
 
     pub fn kind_label(&self) -> &'static str {
@@ -113,7 +130,7 @@ impl Title {
 }
 
 const SHORT: &str = "id type format status episodes chapters countryOfOrigin averageScore seasonYear \
-     startDate{year} siteUrl isAdult genres title{romaji english native} synonyms coverImage{large}";
+     startDate{year} endDate{year month day} siteUrl isAdult genres title{romaji english native} synonyms coverImage{large}";
 
 fn query(rest: &str) -> String {
     let full = format!(
@@ -218,6 +235,10 @@ fn parse(v: &Value) -> Title {
         score: number(&v["averageScore"]),
         genres: list(&v["genres"]),
         country: text(&v["countryOfOrigin"]),
+        ended: v["endDate"]["year"].as_i64().map_or(0, |year| {
+            let part = |name: &str| v["endDate"][name].as_i64().unwrap_or(1);
+            (day_number(year, part("month"), part("day")) * 86_400).max(0) as u64
+        }),
         adult: v["isAdult"].as_bool().unwrap_or_default(),
         description: plain(v["description"].as_str().unwrap_or_default()),
         url: text(&v["siteUrl"]),
@@ -318,7 +339,7 @@ mod tests {
         let title = parse(&json!({
             "id": 1, "type": "MANGA", "format": "MANGA", "countryOfOrigin": "KR", "chapters": 201,
             "status": "RELEASING", "title": {"romaji": "Na Honjaman", "english": "Solo Leveling"},
-            "synonyms": ["I Level Up Alone"], "startDate": {"year": 2018},
+            "synonyms": ["I Level Up Alone"], "startDate": {"year": 2018}, "endDate": {"year": 1970, "month": 1, "day": 3},
             "description": "One.<br><br>\n<i>Two</i> &amp; three",
             "externalLinks": [
                 {"site": "Shop", "url": "https://shop.test", "type": "INFO"},
@@ -329,10 +350,22 @@ mod tests {
         assert_eq!(title.title, "Solo Leveling");
         assert_eq!(title.names.len(), 3);
         assert_eq!((title.kind_label(), title.status_label()), ("Manhwa", "Ongoing"));
-        assert_eq!((title.count, title.year), (201, 2018));
+        assert_eq!((title.count, title.year, title.ended), (201, 2018, 2 * 86_400));
         assert_eq!(title.description, "One.\nTwo & three");
         assert_eq!(title.links.len(), 1);
         assert_eq!(title.similar.len(), 1);
+    }
+
+    #[test]
+    fn the_last_episode_came_a_week_before_the_next() {
+        let day = 86_400;
+        let now = 100 * day * 1000;
+        let next = |episode, at: u64| Title { next: Some((episode, at * day)), ..Default::default() }.last_aired(now);
+        assert_eq!(next(5, 103), Some(96 * day * 1000));
+        assert_eq!(next(5, 99), Some(99 * day * 1000), "it came out since that was asked");
+        assert_eq!(next(5, 120), None, "it takes a break");
+        assert_eq!(next(1, 103), None);
+        assert_eq!(Title { ended: 50 * day, ..Default::default() }.last_aired(now), Some(50 * day * 1000));
     }
 
     /// Needs the network: `cargo test -- --ignored`.

@@ -10,7 +10,7 @@ use crate::bridge::{Filters, Query, Trouble};
 use crate::browse::{Alternatives, Hits, Match, Search};
 use crate::cache::{self, CachedChapter, ChapterPage, now_ms};
 use crate::library::Picker;
-use crate::settings::Side;
+use crate::settings::{LibrarySort, Order, Side};
 use crate::episodes::{EpisodeJob, EpisodeStatus, StoredAnime, StoredEpisode};
 use crate::miruro::AudioMode;
 use crate::marks::Mark;
@@ -64,6 +64,10 @@ pub const ALL: &[Scene] = &[
     ("stats-new", |s| at_only(s, Screen::Stats)),
     ("downloads", downloads),
     ("downloads-anime", downloads_anime),
+    ("home-updated", |s| updated_first(s, Screen::Home, Side::Manga)),
+    ("home-anime-updated", |s| updated_first(s, Screen::Home, Side::Anime)),
+    ("library-updated", |s| updated_first(s, Screen::Library, Side::Manga)),
+    ("anime-updated", |s| updated_first(s, Screen::Anime, Side::Anime)),
     ("confirm", confirm),
     ("music", music),
     ("music-series", music_series),
@@ -246,6 +250,7 @@ fn filled(s: &mut State) {
             seen: n as u32 * 3,
             at: now_ms() - n as u64,
             fresh: u32::from(n == 1) * 2,
+            ..Default::default()
         })
         .collect();
 }
@@ -376,6 +381,7 @@ fn results(s: &mut State) {
             ("ASURASCANS".into(), Hits::Failed(Trouble::new("protected", "The site asks for a browser check"))),
             ("BATCAVE".into(), Hits::Waiting),
         ],
+        chapter_counts: Default::default(),
         cancel: Default::default(),
     });
 }
@@ -522,6 +528,20 @@ fn downloads(s: &mut State) {
     s.cache.stats.downloads = 69 << 20;
     s.unfolded.insert(second.id);
     s.screen = Screen::Downloads;
+}
+
+/// The covers with the latest update first.
+fn updated_first(s: &mut State, screen: Screen, side: Side) {
+    at(s, screen);
+    s.settings.home = side;
+    s.settings.home_order = Order::Updated;
+    s.settings.anime_order = Order::Updated;
+    s.settings.sort = LibrarySort::Updated;
+    for (n, w) in s.anime.list.iter_mut().enumerate() {
+        w.title.status = "RELEASING".into();
+        let days = [6, 1, 5, 3][n % 4];
+        w.title.next = Some((10, now_ms() / 1000 + days * 86_400));
+    }
 }
 
 fn episode_job(n: u64, status: EpisodeStatus) -> EpisodeJob {

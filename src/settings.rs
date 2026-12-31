@@ -72,26 +72,55 @@ impl Side {
     }
 }
 
+/// How the covers of the home screen and of the anime list are ordered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Order {
+    /// What was read or watched last.
+    #[default]
+    Last,
+    /// What has the newest chapter or episode.
+    Updated,
+}
+
+impl Order {
+    pub const ALL: [Order; 2] = [Order::Last, Order::Updated];
+
+    pub fn label(self, side: Side) -> &'static str {
+        match (self, side) {
+            (Order::Last, Side::Manga) => "Last read",
+            (Order::Last, Side::Anime) => "Last watched",
+            (Order::Updated, _) => "Latest update",
+        }
+    }
+}
+
 /// How the library is ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LibrarySort {
     #[default]
     LastRead,
+    Updated,
     Title,
     Unread,
     Added,
 }
 
 impl LibrarySort {
-    pub const ALL: [LibrarySort; 4] =
-        [LibrarySort::LastRead, LibrarySort::Title, LibrarySort::Unread, LibrarySort::Added];
+    pub const ALL: [LibrarySort; 5] = [
+        LibrarySort::LastRead,
+        LibrarySort::Updated,
+        LibrarySort::Title,
+        LibrarySort::Unread,
+        LibrarySort::Added,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             LibrarySort::LastRead => "Last read",
+            LibrarySort::Updated => "Latest update",
             LibrarySort::Title => "Title",
             LibrarySort::Unread => "Most unread",
-            LibrarySort::Added => "Newest",
+            LibrarySort::Added => "Last added",
         }
     }
 }
@@ -131,7 +160,12 @@ pub struct Settings {
     /// Look for new chapters when the app starts.
     pub check_updates: bool,
     pub checked_at: u64,
+    pub episodes_checked_at: u64,
     pub sort: LibrarySort,
+    /// The order of both sides of the home screen.
+    pub home_order: Order,
+    /// The order of the anime list.
+    pub anime_order: Order,
     pub newest_first: bool,
     pub searches: Vec<String>,
     /// The library's shelves besides the ones that come with the app.
@@ -144,10 +178,38 @@ pub struct Settings {
     pub anime_mode: AudioMode,
     /// Preferred anime stream quality ("best", "1080p", "720p", "480p", "360p", "worst").
     pub anime_quality: String,
+    /// Maximum decoded video height in the built-in player (720 or 1080).
+    pub anime_max_height: u32,
     /// Automatically skip anime intros and outros when skip times are available.
     pub anime_auto_skip: bool,
-    /// Built-in anime player volume (0.0 to 1.0).
+    /// Automatically advance to the next episode when the current one finishes.
+    pub anime_auto_next: bool,
+    /// Start episodes with subtitles enabled by default.
+    pub anime_subtitles: bool,
+    /// Subtitle font size in pixels (14, 18, 22, 26).
+    pub anime_sub_size: f32,
+    /// Subtitle timing offset in seconds (-5.0 to +5.0).
+    pub anime_sub_offset: f64,
+    /// Subtitle background style (0 = Minimal, 1 = Dim box, 2 = Solid box).
+    pub anime_sub_bg: u8,
+    /// Subtitle vertical position (0 = Low, 1 = Normal, 2 = High).
+    pub anime_sub_pos: u8,
+    /// Playback speed multiplier (0.5 to 2.0).
+    pub anime_speed: f32,
+    /// Fill/crop video to window instead of letterboxing.
+    pub anime_fill: bool,
+    /// Dynamic loudness normalization (night mode) for anime audio.
+    pub anime_night_mode: bool,
+    /// Show live playback & A/V sync stats overlay in the player.
+    pub anime_stats: bool,
+    /// How many seconds Left/Right arrow keys seek in the anime player.
+    pub anime_seek_secs: u32,
+    /// Integrate anime playback with Windows System Media Transport Controls (F8, media keys, overlay).
+    pub anime_media_controls: bool,
+    /// Built-in anime player volume (0.0 to 2.0, supporting up to 200% boost).
     pub anime_volume: f32,
+    /// Check GitHub Releases on bootup and download changed components automatically.
+    pub auto_update: bool,
 }
 
 /// English sources that read well from start to end when they were last tried (see
@@ -186,7 +248,10 @@ impl Default for Settings {
             adult: false,
             check_updates: true,
             checked_at: 0,
+            episodes_checked_at: 0,
             sort: LibrarySort::LastRead,
+            home_order: Order::default(),
+            anime_order: Order::default(),
             newest_first: true,
             searches: Vec::new(),
             categories: Vec::new(),
@@ -194,8 +259,22 @@ impl Default for Settings {
             backup_folder: String::new(),
             anime_mode: AudioMode::Sub,
             anime_quality: "best".to_string(),
+            anime_max_height: 1080,
             anime_auto_skip: false,
+            anime_auto_next: true,
+            anime_subtitles: true,
+            anime_sub_size: 18.0,
+            anime_sub_offset: 0.0,
+            anime_sub_bg: 1,
+            anime_sub_pos: 1,
+            anime_speed: 1.0,
+            anime_fill: false,
+            anime_night_mode: false,
+            anime_stats: false,
+            anime_seek_secs: 5,
+            anime_media_controls: true,
             anime_volume: 1.0,
+            auto_update: true,
         }
     }
 }

@@ -4,7 +4,7 @@ use rune::{Cx, El, col, el, row};
 use rune_kit::Kit;
 
 use super::history::parts;
-use super::{EDGE, GAP, cover, date, empty, header, icons, primary, quiet, room, scroll, section, words};
+use super::{EDGE, GAP, date, empty, header, icons, primary, quiet, room, scroll, section, words};
 use crate::app::{Screen, State};
 use crate::cache::now_ms;
 use crate::genres::shown;
@@ -178,10 +178,10 @@ fn most(s: &State, k: &Kit, totals: &Totals, width: f32) -> El {
                 .radius(8.0)
                 .hover(k.c.hover)
                 .role("button")
-                .label(format!("Open {}", r.manga.title))
+                .label(format!("Open {}", r.display_title()))
                 .focusable(true)
                 .on_press(move |s: &mut State| s.open_series(id))
-                .child(cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, 34.0, 46.0))
+                .child(super::record_cover(s, r, false, 34.0, 46.0))
                 .child(
                     col()
                         .grow(1.0)
@@ -192,7 +192,7 @@ fn most(s: &State, k: &Kit, totals: &Totals, width: f32) -> El {
                                 .w_full()
                                 .gap(10.0)
                                 .child(
-                                    words(r.manga.title.clone(), 13.0, 540.0, k.c.text_base)
+                                    words(r.display_title().to_string(), 13.0, 540.0, k.c.text_base)
                                         .truncate()
                                         .grow(1.0)
                                         .min_w(0.0),

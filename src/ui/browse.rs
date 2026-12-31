@@ -741,7 +741,7 @@ pub fn alternatives(s: &State, cx: &Cx<State>, k: &Kit, id: i64) -> El {
         .build(k)
         .key("look-again");
     let about = format!("Now on {}", s.source_title(&r.manga.source));
-    let page = col().w_full().h_full().child(header(s, k, r.manga.title.clone(), about, row().child(again)));
+    let page = col().w_full().h_full().child(header(s, k, r.display_title().to_string(), about, row().child(again)));
     let Some(found_by) = s.alternatives.as_ref().filter(|a| a.of == id) else {
         return page.child(busy(k, "Looking…"));
     };
@@ -852,6 +852,11 @@ fn title_card_with(
                 .key(format!("{prefix}-add-{id}"))
         })
     };
+    let about_right = if !anime && title.count > 0 {
+        format!("{} ch", title.count)
+    } else {
+        String::new()
+    };
     card(
         s,
         k,
@@ -861,6 +866,8 @@ fn title_card_with(
             cover: &title.cover,
             title: &title.title,
             about: about.to_string(),
+            about_right,
+            fresh: s.anime.entry(id).filter(|_| anime).map_or(0, |w| w.fresh as usize),
             badge,
             ..Default::default()
         },

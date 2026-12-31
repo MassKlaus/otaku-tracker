@@ -34,7 +34,7 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
 - **Find on other sources.** Looks for a series on every source in your languages, says which are ahead
   and which have gaps, and switches to one with your place and read chapters kept. It also shows
   similar series and the anime made from it.
-- **Catch up with your phone.** A backup of Futon or Kotatsu brings over what you read there: the later
+- **Catch up with your phone.** A backup of this app's Android version, Futon or Kotatsu brings over what you read there: the later
   place counts, and nothing read here is lost.
 - **Backup.** Every day by itself, into a folder you pick, and put back from Settings. Downloads and
   plugins are not in it.
@@ -46,8 +46,9 @@ elsewhere when a site falls behind, and keeps a list of the anime you watch.
   setting for all of them says whether music starts and stops with a chapter. A floating button pauses
   it and goes on from any screen, and the reader's music menu has the rest. Each has its own volume, bass, middle and treble, and blend between songs. Songs are measured
   once and made equally loud without squashing them. MP3, FLAC, M4A, OGG, Opus and WAV are read.
-- **Anime.** Search, episodes seen, where to watch, and the manga behind it, from AniList. Anime
-  isn't played in the app: its links open in your browser.
+- **Anime.** Search, a list of what you watch, and new episodes, from AniList. Episodes play in the app,
+  subbed or dubbed, with subtitles and skipping of intros, and go on where you left them. They can be
+  downloaded like chapters. Playing and downloading need [ffmpeg](https://ffmpeg.org).
 
 Some sites ask for a browser check. You can open them in a browser, try another source, or enable
 [FlareSolverr](#optional-flaresolverr) for that source.

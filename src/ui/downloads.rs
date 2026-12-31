@@ -248,11 +248,13 @@ fn series(s: &State, k: &Kit, id: i64) -> El {
     let bytes: u64 = chapters.iter().filter_map(|c| s.cache.sizes.get(&c.url)).sum();
     let open = s.unfolded.contains(&id);
     let keys: Vec<String> = chapters.iter().map(|c| c.url.clone()).collect();
-    let title = first.series.clone();
-    let url = s.record(id).map_or("", |r| r.manga.cover.as_str());
+    let title = s.record(id).map_or_else(|| first.series.clone(), |r| r.display_title().to_string());
     let about = facts([&count(chapters.len(), "chapter"), &size_label(bytes), &s.source_title(&first.source)]);
     let ask_title = format!("Delete {} of {title}?", count(keys.len(), "chapter"));
-    let picture = cover(s, &first.source, url, &title, 40.0, 58.0);
+    let picture = match s.record(id) {
+        Some(r) => super::record_cover(s, r, false, 40.0, 58.0),
+        None => cover(s, &first.source, "", &title, 40.0, 58.0),
+    };
     let page = s.record(id).is_some().then(|| {
         button("Open series", &icons::LIBRARY).on_press(move |s: &mut State| s.open_series(id)).build(k).key("open")
     });

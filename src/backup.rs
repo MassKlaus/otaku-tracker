@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rune::LocalTime;
 use serde::de::DeserializeOwned;
 
-use crate::anime::Watched;
+use crate::anime::{Places, Watched};
 use crate::app::{Act, State};
 use crate::cache::{self, now_ms};
 use crate::library::count;
@@ -21,8 +21,9 @@ use crate::store::{self, Record};
 use crate::suggest::Suggestions;
 
 /// The file that tells a backup of this app from any other zip.
-const MARK: &str = "otaku-tracker.json";
-const LISTS: [&str; 5] = ["settings.json", "music.json", "anime.json", "log.json", "suggestions.json"];
+pub const MARK: &str = "otaku-tracker.json";
+const LISTS: [&str; 6] =
+    ["settings.json", "music.json", "anime.json", "episodes.json", "log.json", "suggestions.json"];
 /// No file in a backup is near this size.
 const MOST: u64 = 256 * 1024 * 1024;
 
@@ -60,10 +61,13 @@ pub struct Saved {
     pub settings: Option<Settings>,
     pub music: Option<music::Saved>,
     pub anime: Option<Vec<Watched>>,
+    pub places: Option<Places>,
     pub log: Option<Log>,
     pub suggestions: Option<Suggestions>,
     /// The pictures of the bookmarks, by the names of their files.
     pub pictures: Vec<(String, Vec<u8>)>,
+    /// Custom series covers, by the names of their files.
+    pub covers: Vec<(String, Vec<u8>)>,
 }
 
 /// Writes a backup and throws away the oldest of its sort. Gives the name of the file.
@@ -110,12 +114,27 @@ fn pack(data: &Path, to: &Path) -> std::io::Result<()> {
             zip.write_all(&std::fs::read(file.path())?)?;
         }
     }
+    for file in std::fs::read_dir(data.join("covers")).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if is_cover_picture(&name) {
+            zip.start_file(format!("covers/{name}"), options)?;
+            zip.write_all(&std::fs::read(file.path())?)?;
+        }
+    }
     zip.finish()?.sync_all()
 }
 
 /// Whether this is what the app calls a bookmark's picture, which leaves no room for a path.
 fn is_picture(name: &str) -> bool {
     name.strip_suffix(".jpg").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether this is a series' custom cover file (`<i64>.jpg`), which may have a leading `-`.
+fn is_cover_picture(name: &str) -> bool {
+    name.strip_suffix(".jpg").is_some_and(|id| {
+        let digits = id.strip_prefix('-').unwrap_or(id);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// The backups of one sort in a folder, oldest first. Only names this app gives are listed.
@@ -145,9 +164,11 @@ pub fn read(path: &Path) -> Result<Saved, String> {
         settings: None,
         music: None,
         anime: None,
+        places: None,
         log: None,
         suggestions: None,
         pictures: Vec::new(),
+        covers: Vec::new(),
     };
     for at in 0..zip.len() {
         let damaged = |_| "The backup is damaged".to_string();
@@ -159,10 +180,14 @@ pub fn read(path: &Path) -> Result<Saved, String> {
             "settings.json" => saved.settings = Some(parse(&bytes)?),
             "music.json" => saved.music = Some(parse(&bytes)?),
             "anime.json" => saved.anime = Some(parse(&bytes)?),
+            "episodes.json" => saved.places = Some(parse(&bytes)?),
             "log.json" => saved.log = Some(parse(&bytes)?),
             "suggestions.json" => saved.suggestions = Some(parse(&bytes)?),
             name if name.strip_prefix("marks/").is_some_and(is_picture) => {
                 saved.pictures.push((name["marks/".len()..].to_string(), bytes));
+            }
+            name if name.strip_prefix("covers/").is_some_and(is_cover_picture) => {
+                saved.covers.push((name["covers/".len()..].to_string(), bytes));
             }
             name if name.starts_with("library/") => saved.records.push(parse(&bytes)?),
             _ => {}
@@ -278,6 +303,10 @@ impl State {
             self.anime.list = list;
             self.store.save("anime.json", &self.anime.list);
         }
+        if let Some(places) = saved.places {
+            self.anime.places = places;
+            self.store.save("episodes.json", &self.anime.places);
+        }
         // Older backups have neither; then what is here stays.
         if let Some(log) = saved.log {
             self.log = log;
@@ -288,10 +317,13 @@ impl State {
             self.store.save("suggestions.json", &self.suggestions);
         }
         let pictures = saved.pictures;
+        let covers = saved.covers;
         self.task(
             move |_| {
                 let folder = store::data_dir().join("marks");
                 pictures.iter().for_each(|(name, bytes)| cache::write_atomic(&folder.join(name), bytes));
+                let covers_dir = store::data_dir().join("covers");
+                covers.iter().for_each(|(name, bytes)| cache::write_atomic(&covers_dir.join(name), bytes));
             },
             |s, ()| s.images.retry_missing(),
         );
@@ -327,6 +359,9 @@ mod tests {
         std::fs::create_dir_all(data.join("marks")).unwrap();
         std::fs::write(data.join("marks/77.jpg"), "a picture").unwrap();
         std::fs::write(data.join("marks/other.jpg"), "not ours").unwrap();
+        std::fs::create_dir_all(data.join("covers")).unwrap();
+        std::fs::write(data.join("covers/-5.jpg"), "custom cover").unwrap();
+        std::fs::write(data.join("covers/bad.jpg"), "not ours").unwrap();
         std::fs::write(data.join("log.json"), r#"{"days":{"20816":{"chapters":3,"ms":5}}}"#).unwrap();
         let name = write(&data, &data.join("backups"), Why::Asked, "2026-01-02-030405").unwrap();
         let saved = read(&data.join("backups").join(name)).unwrap();
@@ -336,6 +371,7 @@ mod tests {
         assert_eq!(s.confirm.as_ref().unwrap().act, Act::Restore);
         let saved = s.restoring.take().unwrap();
         assert_eq!(saved.pictures, [("77.jpg".to_string(), b"a picture".to_vec())]);
+        assert_eq!(saved.covers, [("-5.jpg".to_string(), b"custom cover".to_vec())]);
         s.put_back(saved);
         assert_eq!(s.log.days[&20_816].chapters, 3);
         assert_eq!(s.records.keys().collect::<Vec<_>>(), [&-5]);

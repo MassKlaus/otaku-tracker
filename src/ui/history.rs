@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, LocalTime, Tx, col, el, row};
 use rune_kit::{Kit, SegmentedControl};
 
-use super::{EDGE, button, cover, day, empty, header, icon_button, icons, primary, scroll, section, words};
+use super::{EDGE, button, day, empty, header, icon_button, icons, primary, record_cover, scroll, section, words};
 use crate::app::{Act, Screen, State};
 use crate::store::Record;
 
@@ -102,16 +102,16 @@ fn entry(s: &State, k: &Kit, r: &Record) -> El {
         .radius(10.0)
         .hover(k.c.hover)
         .role("button")
-        .label(format!("Open {}", r.manga.title))
+        .label(format!("Open {}", r.display_title()))
         .focusable(true)
         .on_press(move |s: &mut State| s.open_series(id))
-        .child(cover(s, &r.manga.source, &r.manga.cover, &r.manga.title, 46.0, 66.0))
+        .child(record_cover(s, r, false, 46.0, 66.0))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(3.0)
-                .child(words(r.manga.title.clone(), 14.0, 580.0, k.c.text_base).truncate())
+                .child(words(r.display_title().to_string(), 14.0, 580.0, k.c.text_base).truncate())
                 .child(words(format!("{} · {reached}", place.label), 12.5, 400.0, k.c.text_muted).truncate())
                 .child(words(
                     format!("{:02}:{:02} · {}", t.hour, t.minute, s.source_title(&r.manga.source)),
